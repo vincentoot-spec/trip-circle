@@ -1,0 +1,33 @@
+{
+  "name": "trip-circle",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "旅伴圈 TripCircle — 親友共同旅遊靈感庫、智慧地圖排程與手機出遊手冊 PWA",
+  "scripts": {
+    "dev": "vite",
+    "server": "node server.js --port=3001",
+    "build": "tsc -b && vite build",
+    "test": "node --test tests/tripCircle.test.mjs",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@vis.gl/react-google-maps": "^1.5.2",
+    "express": "^4.21.2",
+    "firebase": "^11.4.0",
+    "firebase-admin": "^13.2.0",
+    "lucide-react": "^0.477.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/google.maps": "^3.58.1",
+    "@types/node": "^22.13.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  }
+}

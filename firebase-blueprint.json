@@ -1,0 +1,166 @@
+{
+  "entities": {
+    "Circle": {
+      "title": "Travel Circle",
+      "description": "Shared travel inspiration workspace for personal use, families, or friend groups.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 60 },
+        "emoji": { "type": "string", "maxLength": 16 },
+        "description": { "type": "string", "maxLength": 160 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "memberIds": { "type": "array", "maxItems": 50 },
+        "memberLabels": { "type": "array", "maxItems": 50 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["name", "emoji", "description", "ownerId", "memberIds", "memberLabels", "createdAt", "updatedAt"]
+    },
+    "CircleInvite": {
+      "title": "Circle Invite",
+      "description": "Server-managed invitation codes redeemed via backend API using Firebase Admin SDK.",
+      "type": "object",
+      "properties": {
+        "circleId": { "type": "string", "maxLength": 128 },
+        "circleName": { "type": "string", "maxLength": 60 },
+        "circleEmoji": { "type": "string", "maxLength": 16 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "expiresAt": { "type": "timestamp" },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["circleId", "circleName", "circleEmoji", "createdBy", "active", "expiresAt", "createdAt"]
+    },
+    "Spot": {
+      "title": "Travel Inspiration Spot",
+      "description": "Collected travel link, place pin, or note inside a travel circle with member voting.",
+      "type": "object",
+      "properties": {
+        "circleId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 120 },
+        "destination": { "type": "string", "maxLength": 60 },
+        "category": { "type": "string", "enum": ["food", "sight", "stay", "experience", "shopping"] },
+        "sourceUrl": { "type": "string", "maxLength": 2000 },
+        "imageUrl": { "type": "string", "maxLength": 2000 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "placeId": { "type": "string", "maxLength": 200 },
+        "address": { "type": "string", "maxLength": 200 },
+        "hasCoords": { "type": "boolean" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "voterIds": { "type": "array", "maxItems": 50 },
+        "voteCount": { "type": "integer" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": [
+        "circleId",
+        "ownerId",
+        "authorName",
+        "title",
+        "destination",
+        "category",
+        "sourceUrl",
+        "imageUrl",
+        "summary",
+        "notes",
+        "placeId",
+        "address",
+        "hasCoords",
+        "lat",
+        "lng",
+        "voterIds",
+        "voteCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SpotComment": {
+      "title": "Spot Comment",
+      "description": "Discussion comment on a travel inspiration spot.",
+      "type": "object",
+      "properties": {
+        "spotId": { "type": "string", "maxLength": 128 },
+        "circleId": { "type": "string", "maxLength": 128 },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 40 },
+        "text": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["spotId", "circleId", "authorId", "authorName", "text", "createdAt"]
+    },
+    "Trip": {
+      "title": "Trip Itinerary & Extensions",
+      "description": "Private circle-scoped multi-day trip schedule, checklist, logistics, and publishing flags.",
+      "type": "object",
+      "properties": {
+        "circleId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 100 },
+        "destination": { "type": "string", "maxLength": 60 },
+        "startDate": { "type": "string", "maxLength": 10 },
+        "daysCount": { "type": "integer" },
+        "isPublicGuide": { "type": "boolean" },
+        "includeCodesInGuide": { "type": "boolean" },
+        "enabledExtensions": { "type": "array", "maxItems": 10 },
+        "scheduleJson": { "type": "string", "maxLength": 150000 },
+        "checklistJson": { "type": "string", "maxLength": 50000 },
+        "logisticsJson": { "type": "string", "maxLength": 50000 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": [
+        "circleId",
+        "ownerId",
+        "title",
+        "destination",
+        "startDate",
+        "daysCount",
+        "isPublicGuide",
+        "includeCodesInGuide",
+        "enabledExtensions",
+        "scheduleJson",
+        "checklistJson",
+        "logisticsJson",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicGuide": {
+      "title": "Public Read-Only Travel Guide",
+      "description": "Sanitized public snapshot of a published trip omitting checklistJson, ownerId, circleId, and opt-in confirmation codes.",
+      "type": "object",
+      "properties": {
+        "active": { "type": "boolean" },
+        "title": { "type": "string", "maxLength": 100 },
+        "destination": { "type": "string", "maxLength": 60 },
+        "startDate": { "type": "string", "maxLength": 10 },
+        "daysCount": { "type": "integer" },
+        "scheduleJson": { "type": "string", "maxLength": 150000 },
+        "logisticsJson": { "type": "string", "maxLength": 50000 },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": [
+        "active",
+        "title",
+        "destination",
+        "startDate",
+        "daysCount",
+        "scheduleJson",
+        "logisticsJson",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/circles/{circleId}": { "schema": "Circle", "description": "Travel circles owned and collaborated on by members" },
+    "/circleInvites/{inviteCode}": { "schema": "CircleInvite", "description": "Backend-only invite codes managed by server.js" },
+    "/spots/{spotId}": { "schema": "Spot", "description": "Shared travel inspiration cards inside circles" },
+    "/spotComments/{commentId}": { "schema": "SpotComment", "description": "Circle member discussion comments on spots" },
+    "/trips/{tripId}": { "schema": "Trip", "description": "Circle-private trip plans and extension data" },
+    "/publicGuides/{tripId}": { "schema": "PublicGuide", "description": "Sanitized single-doc public read-only guide snapshots" }
+  }
+}
