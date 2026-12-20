@@ -156,6 +156,8 @@ function doPost(e) {
       switch (action) {
         case 'createCircle':
           return jsonResponse(handleCreateCircle(payload, actor));
+        case 'updateCircle':
+          return jsonResponse(handleUpdateCircle(payload, actor));
         case 'updateCircleAccess':
           return jsonResponse(handleUpdateCircleAccess(payload, actor));
         case 'deleteCircle':
@@ -563,6 +565,26 @@ function handleCreateCircle(payload, actor) {
   appendRowObj(t.sheet, t.headers, obj);
   logAudit('createCircle', actor, id, name);
   return { ok: true, id: id };
+}
+
+function handleUpdateCircle(payload, actor) {
+  var id = String(payload.circleId || payload.id || '').trim();
+  var name = sanitizeCell(payload.name, 60);
+  if (!id || !name) return { ok: false, error: '缺少旅遊圈 ID 或名稱。' };
+  var t = getTable('Circles');
+  var row = t.rows.find(function (r) {
+    return String(r.id) === id;
+  });
+  if (!row) return { ok: false, error: '找不到旅遊圈。' };
+  row.name = name;
+  row.emoji = sanitizeCell(payload.emoji || '🧭', 16);
+  row.description = sanitizeCell(payload.description || '', 160);
+  row.ownerEmail = sanitizeCell(row.ownerEmail || '', 120);
+  row.allowedEmailsCsv = sanitizeCell(row.allowedEmailsCsv || '', 500);
+  row.updatedAt = new Date().toISOString();
+  updateRowObj(t.sheet, t.headers, row._rowIndex, row);
+  logAudit('updateCircle', actor, id, name);
+  return { ok: true };
 }
 
 function handleUpdateCircleAccess(payload, actor) {

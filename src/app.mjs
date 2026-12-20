@@ -348,7 +348,11 @@ function renderSpotsView() {
             <h2 style="margin:0;font-size:1.12rem">${escapeHtml(activeCircle.emoji)} ${escapeHtml(activeCircle.name)}</h2>
             <p class="dest-tag" style="margin:2px 0 0">${escapeHtml(activeCircle.description || '共同累積未來出遊口袋名單')}</p>
           </div>
-          ${spots.length > 0 ? '<button class="btn-ghost" id="btn-go-planner">✨ 排成出遊計畫</button>' : ''}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn-secondary btn-sm" id="btn-edit-circle">✏️ 編輯圈子</button>
+            <button class="btn-danger-ghost btn-sm" id="btn-del-circle">🗑 刪除圈子</button>
+            ${spots.length > 0 ? '<button class="btn-ghost btn-sm" id="btn-go-planner">✨ 排成出遊計畫</button>' : ''}
+          </div>
         </div>
       </div>` : ''}
 
@@ -671,6 +675,48 @@ function renderModal() {
       </div>`;
   }
 
+  if (state.modal.kind === 'editCircle') {
+    const circle = state.data.circles.find((c) => c.id === state.modal.circleId);
+    if (!circle) return '';
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="modal-head"><h2 class="modal-title">編輯旅遊圈</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          <form id="form-edit-circle" class="form-stack">
+            <div><label class="field-label">名稱 *</label><input class="field-input" id="edit-circle-name" required maxlength="60" value="${escapeHtml(circle.name)}" /></div>
+            <div class="form-grid-2">
+              <div><label class="field-label">圖示</label><input class="field-input" id="edit-circle-emoji" value="${escapeHtml(circle.emoji || '🧭')}" maxlength="8" /></div>
+              <div><label class="field-label">簡介（選填）</label><input class="field-input" id="edit-circle-desc" maxlength="160" value="${escapeHtml(circle.description || '')}" placeholder="看到想去的都丟進來！" /></div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px">
+              <button type="button" class="btn-secondary" id="btn-cancel-modal">取消</button>
+              <button type="submit" class="btn-primary">儲存變更</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+  }
+
+  if (state.modal.kind === 'confirmDeleteCircle') {
+    const circle = state.data.circles.find((c) => c.id === state.modal.circleId);
+    if (!circle) return '';
+    const spotCount = state.data.spots.filter((s) => s.circleId === circle.id).length;
+    const tripCount = state.data.trips.filter((t) => t.circleId === circle.id).length;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="modal-head"><h2 class="modal-title">確認刪除旅遊圈</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          <div class="banner-alert">
+            <span>即將刪除「${escapeHtml(circle.emoji)} ${escapeHtml(circle.name)}」，這會一併刪除圈內的 ${spotCount} 張靈感卡片與 ${tripCount} 趟出遊計畫，且無法復原。</span>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px">
+            <button type="button" class="btn-secondary" id="btn-cancel-modal">取消</button>
+            <button type="button" class="btn-danger-ghost" id="btn-confirm-del-circle" style="background:var(--accent);color:#fff;border-color:var(--accent)">確認刪除</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
   if (state.modal.kind === 'comments') {
     const spot = state.data.spots.find((s) => s.id === state.modal.spotId);
     const list = state.data.comments.filter((c) => c.spotId === state.modal.spotId);
@@ -964,6 +1010,16 @@ function bindEvents() {
   });
   document.getElementById('btn-new-circle-empty')?.addEventListener('click', () => {
     state.modal = { kind: 'addCircle' };
+    render();
+  });
+  document.getElementById('btn-edit-circle')?.addEventListener('click', () => {
+    if (!state.activeCircleId) return;
+    state.modal = { kind: 'editCircle', circleId: state.activeCircleId };
+    render();
+  });
+  document.getElementById('btn-del-circle')?.addEventListener('click', () => {
+    if (!state.activeCircleId) return;
+    state.modal = { kind: 'confirmDeleteCircle', circleId: state.activeCircleId };
     render();
   });
   document.getElementById('btn-open-add-spot')?.addEventListener('click', () => {
@@ -1456,6 +1512,61 @@ function bindEvents() {
       render();
     } catch (err) {
       showBanner('error', err.message);
+    }
+  });
+
+  document.getElementById('form-edit-circle')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const circle = state.data.circles.find((c) => c.id === state.modal?.circleId);
+    if (!circle) return;
+    const name = document.getElementById('edit-circle-name').value.trim();
+    const emoji = document.getElementById('edit-circle-emoji').value.trim() || '🧭';
+    const description = document.getElementById('edit-circle-desc').value.trim();
+    if (!name) return;
+    try {
+      if (state.cfg.mode === 'cloud') {
+        await callCloudApi(state.cfg, 'updateCircle', {
+          circleId: circle.id,
+          name,
+          emoji,
+          description,
+        });
+      }
+      circle.name = name;
+      circle.emoji = emoji;
+      circle.description = description;
+      persistLocal();
+      state.modal = null;
+      showBanner('ok', `已更新旅遊圈「${name}」。`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '更新旅遊圈失敗。';
+      state.modal = null;
+      if (msg.includes('updateCircle') || msg.includes('不支援的操作指令')) {
+        showBanner('error', '您目前的 Apps Script 尚未更新至最新版，暫不支援修改圈子。請將最新 Code.gs 貼回 Apps Script，點「部署 ➔ 管理部署作業 ➔ 鉛筆編輯 ➔ 版本選新版本 ➔ 部署」（網址不會變）即可使用！');
+      } else {
+        showBanner('error', msg);
+      }
+    }
+  });
+
+  document.getElementById('btn-confirm-del-circle')?.addEventListener('click', async () => {
+    const circle = state.data.circles.find((c) => c.id === state.modal?.circleId);
+    if (!circle) return;
+    try {
+      if (state.cfg.mode === 'cloud') {
+        await callCloudApi(state.cfg, 'deleteCircle', { circleId: circle.id });
+      }
+      state.data.circles = state.data.circles.filter((c) => c.id !== circle.id);
+      state.data.spots = state.data.spots.filter((s) => s.circleId !== circle.id);
+      state.data.comments = state.data.comments.filter((c) => c.circleId !== circle.id);
+      state.data.trips = state.data.trips.filter((t) => t.circleId !== circle.id);
+      persistLocal();
+      ensureSelections();
+      state.modal = null;
+      showBanner('ok', `已刪除旅遊圈「${circle.name}」。`);
+    } catch (err) {
+      state.modal = null;
+      showBanner('error', err instanceof Error ? err.message : '刪除旅遊圈失敗。');
     }
   });
 
