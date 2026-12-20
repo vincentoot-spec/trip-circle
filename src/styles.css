@@ -931,6 +931,64 @@ a:hover {
   border-radius: 6px;
 }
 
+/* Built-in User Guide Modal */
+.modal-sheet-wide {
+  max-width: 680px;
+}
+
+.help-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  background: var(--bg-subtle);
+  padding: 5px;
+  border-radius: 12px;
+  margin-bottom: 14px;
+}
+
+.help-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.help-step-card {
+  border: 1px solid var(--border-soft);
+  background: var(--bg-canvas);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+}
+
+.help-step-title {
+  margin: 0 0 4px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.help-step-desc {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--text-main);
+  line-height: 1.55;
+}
+
+.help-tip-box {
+  margin-top: 12px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  border: 1px solid #b8dbd8;
+  font-size: 0.84rem;
+  color: var(--primary);
+}
+
 @media (min-width: 720px) {
   .app-shell {
     padding-bottom: 0;
@@ -946,6 +1004,9 @@ a:hover {
   }
   .spots-grid {
     grid-template-columns: repeat(2, 1fr);
+  }
+  .help-tabs {
+    grid-template-columns: repeat(4, 1fr);
   }
   .modal-backdrop {
     align-items: center;

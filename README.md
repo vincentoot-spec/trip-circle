@@ -4,6 +4,8 @@
 
 採用 **方案 A：GitHub Pages ＋ Google 試算表強化防護版（Apps Script）＋ OpenStreetMap 免金鑰互動地圖**，**零費用、免綁信用卡、永不休眠**，並支援開源即用的本機體驗模式！
 
+> 📖 **操作說明**：請參閱 [**《完整操作使用說明書（USER_GUIDE.md）》**](./USER_GUIDE.md)，或直接打開線上版點擊右上角 **「📖 說明」** 按鈕（直達連結：https://vincentoot-spec.github.io/trip-circle/#help ）。
+
 ---
 
 ## 核心功能

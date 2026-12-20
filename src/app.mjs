@@ -65,7 +65,11 @@ let leafletMap = null;
 function parseHashRoute() {
   const hash = (window.location.hash || '').replace(/^#/, '');
   if (!hash) return { kind: 'home' };
+  if (hash === 'help') return { kind: 'help' };
   const params = new URLSearchParams(hash);
+  if (params.get('help')) {
+    return { kind: 'help' };
+  }
   if (params.get('guide')) {
     return {
       kind: 'guide',
@@ -191,6 +195,16 @@ async function initRoute() {
     }
     state.modal = { kind: 'settings' };
     render();
+    return;
+  }
+
+  if (state.route.kind === 'help') {
+    state.modal = { kind: 'help', tab: 'quick' };
+    ensureSelections();
+    render();
+    if (state.cfg.mode === 'cloud') {
+      await syncFromCloud();
+    }
     return;
   }
 
@@ -675,9 +689,12 @@ function renderModal() {
       <div class="modal-backdrop">
         <div class="modal-sheet">
           <div class="modal-head"><h2 class="modal-title">雲端試算表連線與安全設定</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
-          <p class="dest-tag" style="margin:0 0 12px">
+          <p class="dest-tag" style="margin:0 0 10px">
             完全免費免綁卡！將您的私人 Google 試算表貼上 <a href="https://github.com/vincentoot-spec/trip-circle/blob/feat/trip-circle-init/backend/Code.gs" target="_blank" rel="noopener noreferrer">backend/Code.gs</a> 部署後，即可在下方連線共編（內建 SHA-256 通行碼驗證、選填 Google 白名單、防暴力猜測限流與防公式注入）。
           </p>
+          <div style="margin-bottom:12px">
+            <button type="button" class="btn-ghost btn-sm" id="btn-settings-to-help">📖 查看 5 分鐘雲端試算表圖文教學</button>
+          </div>
           <form id="form-settings" class="form-stack">
             <div><label class="field-label">儲存模式</label>
               <select class="field-select" id="cfg-mode">
@@ -696,6 +713,124 @@ function renderModal() {
               </div>
             </div>
           </form>
+        </div>
+      </div>`;
+  }
+
+  if (state.modal.kind === 'help') {
+    const tab = state.modal.tab || 'quick';
+    let bodyHtml = '';
+    if (tab === 'quick') {
+      bodyHtml = `
+        <ul class="help-step-list">
+          <li class="help-step-card">
+            <h3 class="help-step-title">📱 安裝到手機主畫面（像原生 App 一樣開啟）</h3>
+            <p class="help-step-desc">
+              <strong>iPhone（Safari）</strong>：點底部「分享」圖示 ➔「加入主畫面」。<br/>
+              <strong>Android（Chrome）</strong>：點右上角「⋮」➔「安裝應用程式」或「加到主畫面」。
+            </p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">🟠 本機單機體驗模式（預設）</h3>
+            <p class="help-step-desc">免設定、打開即用！資料保存在這台裝置的瀏覽器中，適合個人私藏或先試排行程。若要與親友跨手機同步，再切換為雲端模式即可。</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">🟢 Google 試算表雲端共編模式</h3>
+            <p class="help-step-desc">免費、免綁信用卡！資料存在主辦人自己的私人 Google 試算表中，親友輸入連結與通行碼即可同步收藏、投票與共編出遊計畫。</p>
+          </li>
+        </ul>
+        <div class="help-tip-box">
+          💡 小提醒：本機體驗模式的測試資料不會自動覆蓋雲端試算表。準備和家人朋友共編前，建議先到「雲端共編設定」分頁完成連線！
+        </div>`;
+    } else if (tab === 'daily') {
+      bodyHtml = `
+        <ul class="help-step-list">
+          <li class="help-step-card">
+            <h3 class="help-step-title">① 切換／新增旅遊圈</h3>
+            <p class="help-step-desc">上方膠囊列可切換「家庭旅遊圈」、「好友出遊團」或「個人私藏」，點「＋ 新增圈子」即可把不同旅伴的口袋名單分開管理。</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">② 三合一「＋ 收藏靈感」</h3>
+            <p class="help-step-desc">
+              <strong>🔗 貼網址／Maps</strong>：貼上 Google Maps 或 OpenStreetMap 連結點「解析」，會自動抓取精準經緯度；雲端模式下貼文章網址也會嘗試抓標題與摘要。<br/>
+              <strong>📍 免金鑰搜地點</strong>：輸入景點或餐廳名稱點「搜尋」，點選結果即自動綁定座標。<br/>
+              <strong>✍️ 手動筆記</strong>：自由記錄推薦理由、分類與長輩體力叮嚀。
+            </p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">③ 親友按「❤️ 想去」投票 ＆「💬」討論</h3>
+            <p class="help-step-desc">點靈感卡片「🤍 想去」投票，切換排序為「按想去票數」就能選出大家最想去的地方；點「💬」即可針對該景點留言討論。</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">④ 「✨ 排成出遊計畫」＆ 延伸工具</h3>
+            <p class="help-step-desc">
+              系統依地理位置透過 K-Means 智慧分天並順路排序（住宿排在當日尾端），提供 OpenStreetMap 路線地圖與一鍵開啟 <strong>Google Maps 導航</strong>。並內建「<strong>行前清單</strong>」（含常用範本與負責親友分工）與「<strong>航班住宿</strong>」備忘！
+            </p>
+          </li>
+        </ul>`;
+    } else if (tab === 'cloud') {
+      bodyHtml = `
+        <ul class="help-step-list">
+          <li class="help-step-card">
+            <h3 class="help-step-title">1. 建立私人試算表 ＆ 貼上程式</h3>
+            <p class="help-step-desc">在 Google 雲端硬碟新增空白試算表（<strong>保持私人，不需公開</strong>）➔ 點「擴充功能 ➔ Apps Script」➔ 貼上 <a href="https://github.com/vincentoot-spec/trip-circle/blob/feat/trip-circle-init/backend/Code.gs" target="_blank" rel="noopener noreferrer">backend/Code.gs</a> 並儲存。</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">2. 執行 initTripCircle 初始化資料表</h3>
+            <p class="help-step-desc">上方函式選單選 <span class="code-inline">initTripCircle</span> 點「執行」。首次授權會出現提醒：點「審查權限 ➔ 選自己帳號 ➔ 進階 ➔ 前往專案（不安全）➔ 允許」。</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">3. 設定親友通行碼（SHA-256 雜湊保護）</h3>
+            <p class="help-step-desc">修改程式內 <span class="code-inline">setMyCustomPasscode()</span> 的 <span class="code-inline">'trip-circle-2027'</span> 為自訂通行碼（至少 6 碼），儲存後改選該函式點「執行」。</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">4. 部署為網頁應用程式並複製網址</h3>
+            <p class="help-step-desc">點右上角「部署 ➔ 新增部署作業」➔ 選「網頁應用程式」➔ 執行身分選「<strong>我</strong>」、誰可以存取選「<strong>所有人</strong>」（後端會自行用通行碼把關）➔ 複製產出的 <span class="code-inline">/exec</span> 網址。</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">5. 回到網頁連線 ＆ 邀請親友</h3>
+            <p class="help-step-desc">在「連線試算表」填入暱稱、<span class="code-inline">/exec</span> 網址與通行碼並按「儲存並同步」。完成後點「<strong>邀請親友</strong>」把連線連結貼到 LINE，再<strong>另外私訊通行碼</strong>（連結刻意不含密碼以策安全）！</p>
+          </li>
+        </ul>
+        <div style="margin-top:12px;display:flex;justify-content:flex-end">
+          <button type="button" class="btn-primary btn-sm" id="btn-help-to-settings">前往連線試算表設定</button>
+        </div>`;
+    } else {
+      bodyHtml = `
+        <ul class="help-step-list">
+          <li class="help-step-card">
+            <h3 class="help-step-title">1. 開啟「公開唯讀手冊」</h3>
+            <p class="help-step-desc">在「出遊計畫」標題右側勾選「<strong>公開唯讀手冊</strong>」。安全考量預設會自動隱藏訂位代號；若要讓家人看到代號，可再勾選「<strong>含訂位代號</strong>」。</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">2. 複製手冊連結丟進家庭 LINE 群組</h3>
+            <p class="help-step-desc">點「<strong>複製手冊連結</strong>」分享給長輩。長輩點開就是<strong>大字級清爽每日行程表</strong>與「<strong>開啟地圖導航</strong>」大按鈕，<strong>免輸入通行碼、免設定、不怕誤刪行程</strong>！</p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">3. 隨時撤回關閉</h3>
+            <p class="help-step-desc">手冊採用獨立權杖（<span class="code-inline">guideToken</span>）完全隔離，看不到其他靈感庫與私密清單。旅途結束後取消勾選「公開唯讀手冊」，連結即刻失效。</p>
+          </li>
+        </ul>
+        <div class="help-tip-box">
+          💡 小提醒：本機體驗模式的手冊連結僅供同一台裝置預覽；連線 Google 試算表後產生的連結，才能讓長輩在自己的手機直接打開喔！
+        </div>`;
+    }
+
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet modal-sheet-wide">
+          <div class="modal-head"><h2 class="modal-title">📖 旅伴圈 TripCircle 使用說明</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          <div class="help-tabs">
+            <button type="button" class="mode-tab ${tab === 'quick' ? 'active' : ''}" data-help-tab="quick">🚀 快速上手</button>
+            <button type="button" class="mode-tab ${tab === 'daily' ? 'active' : ''}" data-help-tab="daily">🧭 日常 4 步驟</button>
+            <button type="button" class="mode-tab ${tab === 'cloud' ? 'active' : ''}" data-help-tab="cloud">☁️ 雲端共編設定</button>
+            <button type="button" class="mode-tab ${tab === 'elder' ? 'active' : ''}" data-help-tab="elder">👵 長輩唯讀手冊</button>
+          </div>
+          ${bodyHtml}
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:16px;padding-top:12px;border-top:1px solid var(--border-soft)">
+            <a class="dest-tag" href="https://github.com/vincentoot-spec/trip-circle/blob/feat/trip-circle-init/USER_GUIDE.md" target="_blank" rel="noopener noreferrer">↗ 在 GitHub 開啟完整說明書（USER_GUIDE.md）</a>
+            <button type="button" class="btn-secondary btn-sm" id="btn-cancel-modal">我知道了</button>
+          </div>
         </div>
       </div>`;
   }
@@ -727,6 +862,7 @@ function render() {
             <button class="nav-pill ${state.view === 'trips' ? 'active' : ''}" data-view="trips">出遊計畫</button>
           </nav>
           <div class="header-actions">
+            <button class="btn-secondary btn-sm" id="btn-open-help" aria-label="操作使用說明">📖 說明</button>
             ${state.cfg.mode === 'cloud' ? '<button class="btn-secondary btn-sm" id="btn-sync-now">同步</button>' : ''}
             <button class="btn-ghost btn-sm" id="btn-open-settings">${state.cfg.mode === 'cloud' ? '雲端設定' : '連線試算表'}</button>
           </div>
@@ -782,6 +918,10 @@ async function saveTripChanges(trip) {
 function bindEvents() {
   document.getElementById('btn-close-banner')?.addEventListener('click', () => {
     state.banner = null;
+    render();
+  });
+  document.getElementById('btn-open-help')?.addEventListener('click', () => {
+    state.modal = { kind: 'help', tab: 'quick' };
     render();
   });
   document.getElementById('btn-open-settings')?.addEventListener('click', () => {
@@ -1163,6 +1303,20 @@ function bindEvents() {
   document.getElementById('btn-cancel-modal')?.addEventListener('click', () => {
     state.modal = null;
     render();
+  });
+  document.getElementById('btn-settings-to-help')?.addEventListener('click', () => {
+    state.modal = { kind: 'help', tab: 'cloud' };
+    render();
+  });
+  document.getElementById('btn-help-to-settings')?.addEventListener('click', () => {
+    state.modal = { kind: 'settings' };
+    render();
+  });
+  document.querySelectorAll('[data-help-tab]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.modal = { kind: 'help', tab: el.dataset.helpTab };
+      render();
+    });
   });
 
   document.querySelectorAll('[data-spot-mode]').forEach((el) => {
