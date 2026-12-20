@@ -1,7 +1,0 @@
-.git/
-.gitignore
-.env
-.env.*
-node_modules/.cache/
-.cache/
-*.log

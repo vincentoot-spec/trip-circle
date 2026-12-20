@@ -1,8 +1,8 @@
 {
   "name": "旅伴圈 TripCircle",
   "short_name": "旅伴圈",
-  "description": "與家人朋友共同蒐集旅遊靈感、投票討論並產出手機出遊手冊",
-  "start_url": "/",
+  "description": "與家人朋友共同蒐集旅遊靈感、按讚投票並產出免登入手機出遊手冊",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#FAF7F2",
   "theme_color": "#0E5A5A",
