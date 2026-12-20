@@ -190,10 +190,12 @@ async function initRoute() {
   }
 
   if (state.route.kind === 'connect') {
-    if (state.route.api) {
-      state.cfg.scriptUrl = state.route.api;
-    }
-    state.modal = { kind: 'settings' };
+    ensureSelections();
+    state.modal = {
+      kind: 'settings',
+      defaultMode: 'cloud',
+      prefillUrl: state.route.api || state.cfg.scriptUrl,
+    };
     render();
     return;
   }
@@ -334,7 +336,7 @@ function renderSpotsView() {
         <button class="circle-chip" id="btn-new-circle">＋ 新增圈子</button>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        ${state.cfg.mode === 'cloud' && activeCircle ? '<button class="btn-secondary" id="btn-invite-share">邀請親友</button>' : ''}
+        ${state.cfg.mode === 'cloud' ? '<button class="btn-secondary" id="btn-invite-share">邀請親友</button>' : ''}
         <button class="btn-primary" id="btn-open-add-spot">＋ 收藏靈感</button>
       </div>
     </div>
@@ -361,7 +363,12 @@ function renderSpotsView() {
       </select>
     </div>
 
-    ${spots.length === 0
+    ${state.data.circles.length === 0
+      ? `<div class="empty-box">
+          <div>🎉 已連線至您的 Google 試算表！先建立第一個旅遊圈（例如「家庭旅遊圈」或「好友出遊團」），就能開始收藏靈感並邀請親友投票排行程。</div>
+          <button class="btn-primary" id="btn-new-circle-empty" style="margin-top:12px">＋ 建立第一個旅遊圈</button>
+        </div>`
+      : spots.length === 0
       ? '<div class="empty-box">目前還沒有符合條件的靈感卡片。點擊「＋ 收藏靈感」貼上文章／Google Maps 網址，或用免金鑰地圖搜尋景點吧！</div>'
       : `<div class="spots-grid">${spots.map((s) => {
           const m = CATEGORY_META[s.category] || CATEGORY_META.sight;
@@ -685,6 +692,8 @@ function renderModal() {
   }
 
   if (state.modal.kind === 'settings') {
+    const selectedMode = state.modal.defaultMode || state.cfg.mode;
+    const prefillUrl = state.modal.prefillUrl !== undefined ? state.modal.prefillUrl : state.cfg.scriptUrl;
     return `
       <div class="modal-backdrop">
         <div class="modal-sheet">
@@ -698,12 +707,12 @@ function renderModal() {
           <form id="form-settings" class="form-stack">
             <div><label class="field-label">儲存模式</label>
               <select class="field-select" id="cfg-mode">
-                <option value="local" ${state.cfg.mode === 'local' ? 'selected' : ''}>本機單機體驗模式（僅存於此裝置）</option>
-                <option value="cloud" ${state.cfg.mode === 'cloud' ? 'selected' : ''}>Google 試算表雲端共編模式</option>
+                <option value="local" ${selectedMode === 'local' ? 'selected' : ''}>本機單機體驗模式（僅存於此裝置）</option>
+                <option value="cloud" ${selectedMode === 'cloud' ? 'selected' : ''}>Google 試算表雲端共編模式</option>
               </select>
             </div>
             <div><label class="field-label">你的顯示暱稱</label><input class="field-input" id="cfg-name" maxlength="40" value="${escapeHtml(state.cfg.displayName)}" /></div>
-            <div><label class="field-label">Apps Script 網頁應用程式網址（/exec）</label><input class="field-input" id="cfg-url" type="url" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(state.cfg.scriptUrl)}" /></div>
+            <div><label class="field-label">Apps Script 網頁應用程式網址（/exec）</label><input class="field-input" id="cfg-url" type="url" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(prefillUrl)}" /></div>
             <div><label class="field-label">親友通行碼（只會以 HTTPS 送出比對 SHA-256 雜湊）</label><input class="field-input" id="cfg-passcode" type="password" placeholder="輸入後端設定的通行碼" value="${escapeHtml(state.cfg.passcode)}" /></div>
             <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;padding-top:6px">
               <button type="button" class="btn-secondary btn-sm" id="btn-copy-setup-link">複製親友連線連結</button>
@@ -953,7 +962,16 @@ function bindEvents() {
     state.modal = { kind: 'addCircle' };
     render();
   });
+  document.getElementById('btn-new-circle-empty')?.addEventListener('click', () => {
+    state.modal = { kind: 'addCircle' };
+    render();
+  });
   document.getElementById('btn-open-add-spot')?.addEventListener('click', () => {
+    if (!state.activeCircleId) {
+      state.modal = { kind: 'addCircle' };
+      showBanner('ok', '請先建立第一個旅遊圈，就能馬上收藏靈感！');
+      return;
+    }
     state.placeDraft = { title: '', destination: '', category: 'sight', sourceUrl: '', imageUrl: '', summary: '', notes: '', address: '', hasCoords: false, lat: 0, lng: 0, mode: 'url' };
     state.placeResults = [];
     state.modal = { kind: 'addSpot' };
@@ -1489,6 +1507,11 @@ function bindEvents() {
     state.cfg.passcode = document.getElementById('cfg-passcode').value;
     saveConfig(state.cfg);
     state.modal = null;
+    state.banner = null;
+    if (state.route.kind === 'connect') {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      state.route = { kind: 'home' };
+    }
     if (state.cfg.mode === 'cloud') {
       await syncFromCloud();
       if (!state.banner) showBanner('ok', '已成功連線至 Google 試算表安全後端！');
