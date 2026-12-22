@@ -538,7 +538,7 @@ function renderPublicGuideView() {
       <header class="guide-header">
         <div style="font-size:0.86rem;opacity:0.9;margin-bottom:4px">旅伴圈 · 免登入手機出遊手冊</div>
         <h1 class="guide-title">${escapeHtml(g.title)}</h1>
-        <p style="margin:0;opacity:0.95">${escapeHtml(g.destination)} · ${escapeHtml(String(g.daysCount))} 天行程${g.startDate ? ` · ${escapeHtml(g.startDate)} 出發` : ''}</p>
+        <p style="margin:0;opacity:0.95">${escapeHtml(g.destination)} · ${escapeHtml(String(Math.max(Number(g.daysCount) || 1, (g.days || []).length)))} 天行程${g.startDate ? ` · ${escapeHtml(g.startDate)} 出發` : ''}</p>
         <button type="button" class="btn-secondary btn-sm no-print" id="btn-print-guide" style="margin-top:12px">🖨️ 列印／存成 PDF 手冊</button>
       </header>
       ${logisticsHtml}
@@ -662,7 +662,7 @@ function renderPlannerView() {
             <div><label class="field-label">旅程名稱 *</label><input class="field-input" id="trip-title" required maxlength="100" placeholder="例如：2027 家族京都慢活之旅" /></div>
             <div><label class="field-label">目的地</label><input class="field-input" id="trip-dest" maxlength="60" placeholder="例如：京都" value="${escapeHtml(circleSpots[0]?.destination || '')}" /></div>
             <div><label class="field-label">出發日期（選填）</label><input class="field-input" id="trip-date" type="date" /></div>
-            <div><label class="field-label">出遊天數</label><input class="field-input" id="trip-days" type="number" min="1" max="14" value="3" /></div>
+            <div><label class="field-label">出遊天數</label><input class="field-input" id="trip-days" type="number" min="1" max="90" value="3" /></div>
           </div>
           <div>
             <span class="field-label">勾選要排入的靈感（已選 ${state.selectedSpotIds.length} 個）</span>
@@ -992,7 +992,7 @@ function renderPlannerView() {
         <div class="section-bar" style="margin-bottom:10px">
           <div>
             <h2 style="margin:0;font-size:1.22rem">${escapeHtml(activeTrip.title)}</h2>
-            <p class="dest-tag" style="margin:2px 0 0">${escapeHtml(activeTrip.destination)} · ${escapeHtml(String(activeTrip.daysCount))} 天${activeTrip.startDate ? ` · ${escapeHtml(activeTrip.startDate)} 出發` : ''}</p>
+            <p class="dest-tag" style="margin:2px 0 0">${escapeHtml(activeTrip.destination)} · ${escapeHtml(String(Math.max(Number(activeTrip.daysCount) || 1, days.length)))} 天${activeTrip.startDate ? ` · ${escapeHtml(activeTrip.startDate)} 出發` : ''}</p>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center" class="no-print">
             <button type="button" class="btn-secondary btn-sm" id="btn-export-ics">📅 匯出 .ics</button>
@@ -1022,7 +1022,7 @@ function renderPlannerView() {
       <div class="print-header">
         <div style="font-size:0.86rem;color:#0e5a5a;font-weight:700">旅伴圈 TripCircle · 出遊手冊</div>
         <h1 style="margin:4px 0;font-size:1.6rem">${escapeHtml(activeTrip.title)}</h1>
-        <div>${escapeHtml(activeTrip.destination)} · ${escapeHtml(String(activeTrip.daysCount))} 天行程${activeTrip.startDate ? ` · ${escapeHtml(activeTrip.startDate)} 出發` : ''}</div>
+        <div>${escapeHtml(activeTrip.destination)} · ${escapeHtml(String(Math.max(Number(activeTrip.daysCount) || 1, days.length)))} 天行程${activeTrip.startDate ? ` · ${escapeHtml(activeTrip.startDate)} 出發` : ''}</div>
       </div>
       ${printLogistics}
       ${printDays}
@@ -1597,7 +1597,7 @@ function bindEvents() {
     const title = document.getElementById('trip-title').value.trim();
     const destination = document.getElementById('trip-dest').value.trim() || '共同出遊';
     const startDate = document.getElementById('trip-date').value.trim();
-    const daysCount = Math.max(1, Math.min(14, Number(document.getElementById('trip-days').value) || 3));
+    const daysCount = Math.max(1, Math.min(90, Number(document.getElementById('trip-days').value) || 3));
     const chosen = state.data.spots.filter((s) => state.selectedSpotIds.includes(s.id));
     const days = generateSmartSchedule(chosen, daysCount);
     const newTrip = {

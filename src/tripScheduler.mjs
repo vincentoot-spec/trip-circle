@@ -249,7 +249,7 @@ function spotToStopItem(spot, idx) {
  * 4. Evenly interleaves non-geocoded notes and anchors stays cleanly.
  */
 export function generateSmartSchedule(spots, daysCount) {
-  const safeDays = Math.max(1, Math.min(14, Math.floor(Number(daysCount) || 1)));
+  const safeDays = Math.max(1, Math.min(90, Math.floor(Number(daysCount) || 1)));
   const ranked = [...(Array.isArray(spots) ? spots : [])].sort(
     (a, b) => (Number(b.voteCount) || 0) - (Number(a.voteCount) || 0),
   );

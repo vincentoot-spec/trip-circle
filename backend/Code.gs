@@ -530,6 +530,8 @@ function handleBootstrap(actor) {
       return allowedCircleIds[String(tr.circleId)];
     })
     .map(function (tr) {
+      var days = parseJsonSafe(tr.scheduleJson, []);
+      if (!Array.isArray(days)) days = [];
       return {
         id: String(tr.id),
         circleId: String(tr.circleId),
@@ -537,10 +539,10 @@ function handleBootstrap(actor) {
         title: unsanitizeCell(tr.title),
         destination: unsanitizeCell(tr.destination),
         startDate: unsanitizeCell(tr.startDate),
-        daysCount: Number(tr.daysCount) || 1,
+        daysCount: Math.max(Number(tr.daysCount) || 1, days.length),
         isPublicGuide: String(tr.isPublicGuide) === 'true' || tr.isPublicGuide === true,
         includeCodesInGuide: String(tr.includeCodesInGuide) === 'true' || tr.includeCodesInGuide === true,
-        days: parseJsonSafe(tr.scheduleJson, []),
+        days: days,
         checklist: parseJsonSafe(tr.checklistJson, []),
         logistics: parseJsonSafe(tr.logisticsJson, []),
         expenses: parseJsonSafe(tr.expensesJson, []),
@@ -789,7 +791,7 @@ function handleSaveTrip(payload, actor) {
     existing.title = sanitizeCell(tr.title || existing.title, 100);
     existing.destination = sanitizeCell(tr.destination || existing.destination, 60);
     existing.startDate = sanitizeCell(tr.startDate || '', 12);
-    existing.daysCount = Math.max(1, Math.min(14, Number(tr.daysCount) || 1));
+    existing.daysCount = Math.max(1, Math.min(90, Number(tr.daysCount) || 1));
     existing.scheduleJson = safeDaysJson;
     existing.checklistJson = safeChkJson;
     existing.logisticsJson = safeLogJson;
@@ -807,7 +809,7 @@ function handleSaveTrip(payload, actor) {
     title: sanitizeCell(tr.title || '共同出遊計畫', 100),
     destination: sanitizeCell(tr.destination || '未分類', 60),
     startDate: sanitizeCell(tr.startDate || '', 12),
-    daysCount: Math.max(1, Math.min(14, Number(tr.daysCount) || 1)),
+    daysCount: Math.max(1, Math.min(90, Number(tr.daysCount) || 1)),
     isPublicGuide: 'false',
     includeCodesInGuide: 'false',
     guideTokenHash: '',
@@ -892,6 +894,9 @@ function handleGetPublicGuide(payload) {
     };
   });
 
+  var days = parseJsonSafe(row.scheduleJson, []);
+  if (!Array.isArray(days)) days = [];
+
   // 嚴格只回傳單趟公開資訊，絕不回傳 checklist、ownerId、circleId 或任何靈感庫資料
   return {
     ok: true,
@@ -899,8 +904,8 @@ function handleGetPublicGuide(payload) {
       title: unsanitizeCell(row.title),
       destination: unsanitizeCell(row.destination),
       startDate: unsanitizeCell(row.startDate),
-      daysCount: Number(row.daysCount) || 1,
-      days: parseJsonSafe(row.scheduleJson, []),
+      daysCount: Math.max(Number(row.daysCount) || 1, days.length),
+      days: days,
       logistics: sanitizedLogistics,
     },
   };
