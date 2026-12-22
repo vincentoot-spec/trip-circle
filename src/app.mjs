@@ -2,11 +2,11 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs';
+} from './securityUtils.mjs?v=20261222a';
 import {
   generateSmartSchedule,
   optimizeSingleDayRoute,
-} from './tripScheduler.mjs';
+} from './tripScheduler.mjs?v=20261222a';
 import {
   callCloudApi,
   createLocalId,
@@ -15,14 +15,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs';
+} from './apiClient.mjs?v=20261222a';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs';
+} from './extensions.mjs?v=20261222a';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -31,7 +31,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs';
+} from './expenseSplitter.mjs?v=20261222a';
 import {
   addDaysIso,
   buildTripIcs,
@@ -42,7 +42,7 @@ import {
   getCachedDayWeather,
   getCachedOsrmRoute,
   getDayColor,
-} from './tripTools.mjs';
+} from './tripTools.mjs?v=20261222a';
 
 const state = {
   cfg: loadConfig(),
@@ -662,7 +662,7 @@ function renderPlannerView() {
             <div><label class="field-label">旅程名稱 *</label><input class="field-input" id="trip-title" required maxlength="100" placeholder="例如：2027 家族京都慢活之旅" /></div>
             <div><label class="field-label">目的地</label><input class="field-input" id="trip-dest" maxlength="60" placeholder="例如：京都" value="${escapeHtml(circleSpots[0]?.destination || '')}" /></div>
             <div><label class="field-label">出發日期（選填）</label><input class="field-input" id="trip-date" type="date" /></div>
-            <div><label class="field-label">出遊天數</label><input class="field-input" id="trip-days" type="number" min="1" max="90" value="3" /></div>
+            <div><label class="field-label">出遊天數（1～90 天）</label><input class="field-input" id="trip-days" type="number" min="1" max="90" value="3" /></div>
           </div>
           <div>
             <span class="field-label">勾選要排入的靈感（已選 ${state.selectedSpotIds.length} 個）</span>
