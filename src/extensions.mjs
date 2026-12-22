@@ -30,17 +30,17 @@ export const LOGISTICS_KINDS = {
 };
 
 export const TRIP_EXTENSIONS = [
-  { id: 'checklist', label: '行前清單', desc: '打包用品與親友分工', status: 'active' },
-  { id: 'logistics', label: '航班住宿', desc: '機票、飯店與訂位代號', status: 'active' },
+  { id: 'checklist', label: '✅ 行前清單', desc: '打包用品與親友分工', status: 'active' },
+  { id: 'logistics', label: '✈️ 航班住宿', desc: '機票、飯店與訂位代號', status: 'active' },
   {
     id: 'expenses',
-    label: '親友分帳',
-    desc: '參考 spliit-app/spliit 最小轉帳演算法，預留獨立命名空間供後續外掛多幣別記帳與結清。',
-    status: 'coming_soon',
+    label: '💰 親友分帳',
+    desc: '多幣別記帳、免費即時匯率換算與最簡結清轉帳建議',
+    status: 'active',
   },
   {
     id: 'memories',
-    label: '旅途回憶',
+    label: '📸 旅途回憶',
     desc: '參考 AdventureLog 設計，預留回程照片日記、打卡標記與年度旅行足跡擴充插槽。',
     status: 'coming_soon',
   },

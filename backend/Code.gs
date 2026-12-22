@@ -27,7 +27,7 @@ var SHEET_DEFS = {
   Trips: [
     'id', 'circleId', 'ownerId', 'title', 'destination', 'startDate', 'daysCount',
     'isPublicGuide', 'includeCodesInGuide', 'guideTokenHash',
-    'scheduleJson', 'checklistJson', 'logisticsJson', 'createdAt', 'updatedAt',
+    'scheduleJson', 'checklistJson', 'logisticsJson', 'createdAt', 'updatedAt', 'expensesJson',
   ],
   AuditLog: ['timestamp', 'action', 'actor', 'targetId', 'detail'],
 };
@@ -112,6 +112,7 @@ function doGet() {
   return jsonResponse({
     ok: true,
     service: 'TripCircle Google Sheets API',
+    apiVersion: 2,
     authConfigured: Boolean(PropertiesService.getScriptProperties().getProperty('GLOBAL_PASSCODE_HASH')),
     googleLoginConfigured: Boolean(PropertiesService.getScriptProperties().getProperty('GOOGLE_CLIENT_ID')),
   });
@@ -126,6 +127,7 @@ function doPost(e) {
     if (action === 'ping') {
       return jsonResponse({
         ok: true,
+        apiVersion: 2,
         googleClientId: PropertiesService.getScriptProperties().getProperty('GOOGLE_CLIENT_ID') || '',
       });
     }
@@ -164,6 +166,8 @@ function doPost(e) {
           return jsonResponse(handleDeleteCircle(payload, actor));
         case 'addSpot':
           return jsonResponse(handleAddSpot(payload, actor));
+        case 'updateSpot':
+          return jsonResponse(handleUpdateSpot(payload, actor));
         case 'toggleVote':
           return jsonResponse(handleToggleVote(payload, actor));
         case 'deleteSpot':
@@ -375,13 +379,17 @@ function getTable(name) {
     sheet = ss.getSheetByName(name);
   }
   var headers = SHEET_DEFS[name];
+  var lastCol = sheet.getLastColumn();
+  if (sheet.getLastRow() > 0 && lastCol < headers.length) {
+    sheet.getRange(1, lastCol + 1, 1, headers.length - lastCol).setValues([headers.slice(lastCol)]);
+  }
   var values = sheet.getDataRange().getValues();
   var rows = [];
   for (var r = 1; r < values.length; r += 1) {
     var rowObj = { _rowIndex: r + 1 };
     var hasId = false;
     for (var c = 0; c < headers.length; c += 1) {
-      var val = values[r][c];
+      var val = c < values[r].length ? values[r][c] : '';
       if (headers[c] === 'id' && String(val || '').trim()) hasId = true;
       rowObj[headers[c]] = val;
     }
@@ -535,12 +543,14 @@ function handleBootstrap(actor) {
         days: parseJsonSafe(tr.scheduleJson, []),
         checklist: parseJsonSafe(tr.checklistJson, []),
         logistics: parseJsonSafe(tr.logisticsJson, []),
+        expenses: parseJsonSafe(tr.expensesJson, []),
         updatedAt: String(tr.updatedAt || ''),
       };
     });
 
   return {
     ok: true,
+    apiVersion: 2,
     actor: actor,
     data: { circles: circles, spots: spots, comments: comments, trips: trips },
   };
@@ -665,6 +675,37 @@ function handleAddSpot(payload, actor) {
   return { ok: true, id: id };
 }
 
+function handleUpdateSpot(payload, actor) {
+  var s = payload.spot || {};
+  var spotId = String(payload.spotId || s.id || '').trim();
+  var title = sanitizeCell(s.title, 120);
+  if (!spotId || !title) return { ok: false, error: '缺少靈感 ID 或名稱。' };
+  var t = getTable('Spots');
+  var row = t.rows.find(function (r) {
+    return String(r.id) === spotId;
+  });
+  if (!row) return { ok: false, error: '找不到此靈感卡片。' };
+  var hasCoords = Boolean(s.hasCoords && isFinite(Number(s.lat)) && isFinite(Number(s.lng)));
+  row.circleId = sanitizeCell(row.circleId || '', 60);
+  row.authorName = sanitizeCell(row.authorName || '', 40);
+  row.authorId = sanitizeCell(row.authorId || '', 80);
+  row.title = title;
+  row.destination = sanitizeCell(s.destination || '未分類地區', 60);
+  row.category = sanitizeCell(s.category || 'sight', 24);
+  row.sourceUrl = sanitizeCell(sanitizeHttpUrl(s.sourceUrl), 2000);
+  row.imageUrl = sanitizeCell(sanitizeHttpUrl(s.imageUrl), 2000);
+  row.summary = sanitizeCell(s.summary || '', 400);
+  row.notes = sanitizeCell(s.notes || '', 1000);
+  row.address = sanitizeCell(s.address || '', 200);
+  row.hasCoords = hasCoords ? 'true' : 'false';
+  row.lat = hasCoords ? Number(s.lat) : 0;
+  row.lng = hasCoords ? Number(s.lng) : 0;
+  row.updatedAt = new Date().toISOString();
+  updateRowObj(t.sheet, t.headers, row._rowIndex, row);
+  logAudit('updateSpot', actor, spotId, title);
+  return { ok: true };
+}
+
 function handleToggleVote(payload, actor) {
   var spotId = String(payload.spotId || '').trim();
   var t = getTable('Spots');
@@ -742,6 +783,7 @@ function handleSaveTrip(payload, actor) {
   var safeDaysJson = JSON.stringify(Array.isArray(tr.days) ? tr.days : []).slice(0, 48000);
   var safeChkJson = JSON.stringify(Array.isArray(tr.checklist) ? tr.checklist : []).slice(0, 48000);
   var safeLogJson = JSON.stringify(Array.isArray(tr.logistics) ? tr.logistics : []).slice(0, 48000);
+  var safeExpJson = JSON.stringify(Array.isArray(tr.expenses) ? tr.expenses : []).slice(0, 48000);
 
   if (existing) {
     existing.title = sanitizeCell(tr.title || existing.title, 100);
@@ -751,9 +793,10 @@ function handleSaveTrip(payload, actor) {
     existing.scheduleJson = safeDaysJson;
     existing.checklistJson = safeChkJson;
     existing.logisticsJson = safeLogJson;
+    existing.expensesJson = safeExpJson;
     existing.updatedAt = now;
     updateRowObj(t.sheet, t.headers, existing._rowIndex, existing);
-    return { ok: true, id: existing.id };
+    return { ok: true, id: existing.id, expensesSaved: true };
   }
 
   var id = newId('trp');
@@ -773,9 +816,10 @@ function handleSaveTrip(payload, actor) {
     logisticsJson: safeLogJson,
     createdAt: now,
     updatedAt: now,
+    expensesJson: safeExpJson,
   });
   logAudit('createTrip', actor, id, tr.title || '');
-  return { ok: true, id: id };
+  return { ok: true, id: id, expensesSaved: true };
 }
 
 function handleTogglePublicGuide(payload, actor) {

@@ -72,35 +72,87 @@ function twoOptOptimize(route) {
 export function optimizeSingleDayRoute(items) {
   if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? [...items] : [];
 
-  const stays = items.filter((i) => i.category === 'stay');
-  const active = items.filter((i) => i.category !== 'stay');
-  const geo = active.filter((i) => i.hasCoords && Number.isFinite(i.lat) && Number.isFinite(i.lng));
-  const nonGeo = active.filter((i) => !(i.hasCoords && Number.isFinite(i.lat) && Number.isFinite(i.lng)));
+  const hasLocked = items.some((i) => i && i.locked === true);
+  const optimizeUnlocked = (unlockedItems, anchorStart) => {
+    const stays = unlockedItems.filter((i) => i.category === 'stay');
+    const active = unlockedItems.filter((i) => i.category !== 'stay');
+    const geo = active.filter((i) => i.hasCoords && Number.isFinite(i.lat) && Number.isFinite(i.lng));
+    const nonGeo = active.filter((i) => !(i.hasCoords && Number.isFinite(i.lat) && Number.isFinite(i.lng)));
 
-  let orderedGeo = [];
-  if (geo.length <= 2) {
-    orderedGeo = [...geo];
-  } else {
-    // Pick westernmost/northernmost point as stable start for linear sightseeing flow
-    const remaining = [...geo].sort((a, b) => a.lng - b.lng || b.lat - a.lat);
-    const route = [remaining.shift()];
-    while (remaining.length > 0) {
-      const last = route[route.length - 1];
-      let bestIdx = 0;
-      let bestDist = Infinity;
-      for (let i = 0; i < remaining.length; i += 1) {
-        const d = haversineKm(last, remaining[i]);
-        if (d < bestDist) {
-          bestDist = d;
-          bestIdx = i;
+    let orderedGeo = [];
+    if (geo.length <= 2) {
+      orderedGeo = [...geo];
+    } else {
+      const remaining = [...geo].sort((a, b) => a.lng - b.lng || b.lat - a.lat);
+      let startIdx = 0;
+      if (anchorStart) {
+        let bestAnchorDist = Infinity;
+        for (let i = 0; i < remaining.length; i += 1) {
+          const d = haversineKm(anchorStart, remaining[i]);
+          if (d < bestAnchorDist) {
+            bestAnchorDist = d;
+            startIdx = i;
+          }
         }
       }
-      route.push(remaining.splice(bestIdx, 1)[0]);
+      const route = [remaining.splice(startIdx, 1)[0]];
+      while (remaining.length > 0) {
+        const last = route[route.length - 1];
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < remaining.length; i += 1) {
+          const d = haversineKm(last, remaining[i]);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        route.push(remaining.splice(bestIdx, 1)[0]);
+      }
+      orderedGeo = twoOptOptimize(route);
     }
-    orderedGeo = twoOptOptimize(route);
+
+    return [...orderedGeo, ...nonGeo, ...stays];
+  };
+
+  if (!hasLocked) {
+    return assignTimeSlots(optimizeUnlocked(items, null));
   }
 
-  return assignTimeSlots([...orderedGeo, ...nonGeo, ...stays]);
+  const lockedMap = new Map();
+  const unlocked = [];
+  items.forEach((item, idx) => {
+    if (item && item.locked === true) {
+      lockedMap.set(idx, { ...item });
+    } else if (item) {
+      unlocked.push(item);
+    }
+  });
+
+  const firstLocked = lockedMap.get(0);
+  const anchorStart =
+    firstLocked && firstLocked.hasCoords && Number.isFinite(firstLocked.lat) && Number.isFinite(firstLocked.lng)
+      ? firstLocked
+      : null;
+
+  const unlockedOrdered = optimizeUnlocked(unlocked, anchorStart);
+  const result = [];
+  let uIdx = 0;
+  for (let idx = 0; idx < items.length; idx += 1) {
+    if (lockedMap.has(idx)) {
+      result.push(lockedMap.get(idx));
+    } else {
+      const next = unlockedOrdered[uIdx];
+      uIdx += 1;
+      if (next) {
+        result.push({
+          ...next,
+          timeSlot: DEFAULT_SLOTS[idx] || `${String(Math.min(22, 9 + idx * 2)).padStart(2, '0')}:00`,
+        });
+      }
+    }
+  }
+  return result;
 }
 
 function kMeansCluster(points, k) {
@@ -185,6 +237,7 @@ function spotToStopItem(spot, idx) {
     hasCoords: Boolean(spot.hasCoords && Number.isFinite(spot.lat) && Number.isFinite(spot.lng)),
     lat: Number.isFinite(spot.lat) ? spot.lat : 0,
     lng: Number.isFinite(spot.lng) ? spot.lng : 0,
+    locked: false,
   };
 }
 

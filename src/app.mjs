@@ -23,6 +23,15 @@ import {
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
 } from './extensions.mjs';
+import {
+  EXPENSE_CATEGORIES,
+  SUPPORTED_CURRENCIES,
+  buildExpensesCsv,
+  calculateExpenseSummary,
+  fetchLiveRateToTwd,
+  parseCustomShares,
+  parseParticipantsList,
+} from './expenseSplitter.mjs';
 
 const state = {
   cfg: loadConfig(),
@@ -54,11 +63,52 @@ const state = {
     lng: 0,
     mode: 'url',
   },
+  expenseDraft: {
+    currency: 'TWD',
+    rateToBase: '1',
+    splitMode: 'equal',
+    fxStatus: '',
+    title: '',
+    category: 'food',
+    amount: '',
+    payer: '',
+    splitInput: '',
+    date: '',
+    notes: '',
+  },
   publicGuide: null,
   guideError: '',
   guideLoading: false,
   cloudGoogleClientId: '',
 };
+
+function getSuggestedMembers(activeTrip) {
+  const ignored = new Set(['每人', '共同分工', '主辦人', '範例', '未指定']);
+  const names = [];
+  const add = (raw) => {
+    const n = String(raw || '').trim();
+    if (!n || ignored.has(n) || names.includes(n)) return;
+    names.push(n);
+  };
+  add(state.cfg.displayName || '我');
+  for (const exp of activeTrip?.expenses || []) {
+    add(exp.payer);
+    if (Array.isArray(exp.participants)) exp.participants.forEach(add);
+    if (exp.customShares && typeof exp.customShares === 'object') {
+      Object.keys(exp.customShares).forEach(add);
+    }
+  }
+  for (const item of activeTrip?.checklist || []) {
+    add(item.assignee);
+  }
+  for (const sp of state.data.spots || []) {
+    if (sp.circleId === state.activeCircleId) add(sp.authorName);
+  }
+  for (const cm of state.data.comments || []) {
+    if (cm.circleId === state.activeCircleId) add(cm.authorName);
+  }
+  return names;
+}
 
 let leafletMap = null;
 
@@ -398,6 +448,7 @@ function renderSpotsView() {
                   </button>
                   <div style="display:flex;align-items:center;gap:2px">
                     <button class="icon-btn" title="討論留言" data-comments="${escapeHtml(s.id)}">💬<span style="font-size:0.75rem;margin-left:2px">${cCount || ''}</span></button>
+                    <button class="icon-btn" title="編輯靈感" data-edit-spot="${escapeHtml(s.id)}">✏️</button>
                     ${safeSrc ? `<a class="icon-btn" title="開啟原網址" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener noreferrer">↗</a>` : ''}
                     <button class="icon-btn" title="刪除" data-del-spot="${escapeHtml(s.id)}">🗑</button>
                   </div>
@@ -474,14 +525,15 @@ function renderPlannerView() {
             </div>
             <div class="timeline-list">
               ${(day.stops || []).length === 0 ? '<div class="empty-box">這天尚無景點。</div>' : day.stops.map((st, sIdx) => `
-                <div class="stop-row">
+                <div class="stop-row ${st.locked ? 'is-locked' : ''}">
                   <div class="stop-row-head">
                     <span class="stop-index-badge">${sIdx + 1}</span>
                     <div class="stop-main">
-                      <h4 class="stop-title">${escapeHtml(CATEGORY_META[st.category]?.emoji || '📍')} ${escapeHtml(st.title)}</h4>
+                      <h4 class="stop-title">${escapeHtml(CATEGORY_META[st.category]?.emoji || '📍')} ${escapeHtml(st.title)} ${st.locked ? '<span class="meta-tag meta-tag-person" style="margin-left:4px">🔒 已鎖定</span>' : ''}</h4>
                       ${(st.address || st.notes) ? `<p class="stop-address">${escapeHtml(st.address || st.notes)}</p>` : ''}
                     </div>
                     <div style="display:flex;gap:2px">
+                      <button class="icon-btn ${st.locked ? 'is-locked' : ''}" title="${st.locked ? '已鎖定（點此解鎖）' : '鎖定位置（順路排序時不移動）'}" data-lock-stop="${sIdx}">${st.locked ? '🔒' : '🔓'}</button>
                       <button class="icon-btn" data-move-stop="${sIdx}:-1" ${sIdx === 0 ? 'disabled' : ''}>↑</button>
                       <button class="icon-btn" data-move-stop="${sIdx}:1" ${sIdx === day.stops.length - 1 ? 'disabled' : ''}>↓</button>
                       <button class="icon-btn" data-rm-stop="${sIdx}">🗑</button>
@@ -563,6 +615,124 @@ function renderPlannerView() {
           </div>
           ${l.notes ? `<p class="dest-tag" style="margin:8px 0 0">${escapeHtml(l.notes)}</p>` : ''}
         </div>`).join('')}`;
+  } else if (state.activeTripTab === 'expenses') {
+    const expenses = Array.isArray(activeTrip.expenses) ? activeTrip.expenses : [];
+    const summary = calculateExpenseSummary(expenses);
+    const members = getSuggestedMembers(activeTrip);
+    const ed = state.expenseDraft;
+    const defaultPayer = ed.payer || state.cfg.displayName || members[0] || '我';
+    const defaultSplitInput = ed.splitInput || (ed.splitMode === 'equal' ? members.join(', ') : '');
+    const currencyTags = Object.entries(summary.byCurrency)
+      .map(([code, amt]) => `<span class="meta-tag">${escapeHtml(code)} ${amt.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}</span>`)
+      .join(' ');
+    const todayStr = new Date().toISOString().slice(0, 10);
+
+    tabBody = `
+      <div class="expense-summary-grid">
+        <div class="expense-stat-card">
+          <div class="dest-tag">全團總花費（折合台幣）</div>
+          <div class="expense-stat-value">NT$ ${summary.totalBase.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">${currencyTags || '<span class="dest-tag">尚未記帳</span>'}</div>
+        </div>
+        <div class="expense-stat-card" style="display:flex;flex-direction:column;justify-content:space-between;gap:8px">
+          <div class="dest-tag">已記 ${expenses.length} 筆支出 · ${summary.balances.length} 位參與者</div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px">
+            <button type="button" class="btn-secondary btn-sm" id="btn-export-exp-csv" ${expenses.length === 0 ? 'disabled' : ''}>📥 匯出 CSV</button>
+            <button type="button" class="btn-ghost btn-sm" id="btn-copy-settlement" ${expenses.length === 0 ? 'disabled' : ''}>📋 複製結清明細</button>
+          </div>
+        </div>
+      </div>
+
+      ${expenses.length > 0 ? `
+        <div class="transfer-card">
+          <h3 style="margin:0 0 6px;font-size:0.98rem;color:var(--primary)">🧮 最簡結清轉帳建議</h3>
+          ${summary.transfers.length === 0
+            ? '<div class="dest-tag">目前帳務剛好打平，無須轉帳！</div>'
+            : summary.transfers.map((tr) => `
+              <div class="transfer-row">
+                <span><strong>${escapeHtml(tr.from)}</strong> ➔ 轉給 <strong>${escapeHtml(tr.to)}</strong></span>
+                <strong style="color:var(--primary)">NT$ ${tr.amount.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}</strong>
+              </div>`).join('')}
+          <div class="balance-pill-row">
+            ${summary.balances.map((b) => {
+              const cls = b.net > 0.01 ? 'pos' : b.net < -0.01 ? 'neg' : '';
+              const netLabel = b.net > 0.01
+                ? `應收 +${b.net.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}`
+                : b.net < -0.01
+                  ? `應付 ${b.net.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}`
+                  : '已打平';
+              return `<span class="balance-pill ${cls}">${escapeHtml(b.person)}（付 ${b.paid.toLocaleString('zh-TW', { maximumFractionDigits: 2 })} / 攤 ${b.share.toLocaleString('zh-TW', { maximumFractionDigits: 2 })} · ${netLabel}）</span>`;
+            }).join('')}
+          </div>
+        </div>` : ''}
+
+      <form id="form-add-exp" class="form-stack" style="margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--border-soft)">
+        <div class="form-grid-2">
+          <div><label class="field-label">消費項目 *</label><input class="field-input" id="exp-title" required maxlength="80" placeholder="例如：敘敘苑晚餐、JR Pass" value="${escapeHtml(ed.title)}" /></div>
+          <div><label class="field-label">分類</label>
+            <select class="field-select" id="exp-cat">
+              ${Object.entries(EXPENSE_CATEGORIES).map(([k, v]) => `<option value="${k}" ${ed.category === k ? 'selected' : ''}>${v.emoji} ${v.label}</option>`).join('')}
+            </select>
+          </div>
+          <div><label class="field-label">原幣金額 *</label><input class="field-input" id="exp-amount" type="number" step="0.01" min="0.01" required placeholder="例如：12000" value="${escapeHtml(ed.amount)}" /></div>
+          <div><label class="field-label">幣別</label>
+            <select class="field-select" id="exp-currency">
+              ${SUPPORTED_CURRENCIES.map((c) => `<option value="${c.code}" ${ed.currency === c.code ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label">匯率（1 ${escapeHtml(ed.currency)} 折合幾 TWD）</label>
+            <div style="display:flex;gap:8px">
+              <input class="field-input" id="exp-rate" type="number" step="0.000001" min="0.000001" required value="${escapeHtml(ed.rateToBase)}" />
+              <button type="button" class="btn-secondary btn-sm" id="btn-fetch-fx">🔄 抓即時匯率</button>
+            </div>
+            ${ed.fxStatus ? `<p class="dest-tag" style="margin:3px 0 0">${escapeHtml(ed.fxStatus)}</p>` : ''}
+          </div>
+          <div><label class="field-label">先墊付款人 *</label><input class="field-input" id="exp-payer" required maxlength="40" placeholder="例如：小明" value="${escapeHtml(defaultPayer)}" /></div>
+          <div><label class="field-label">分攤方式</label>
+            <select class="field-select" id="exp-split-mode">
+              <option value="equal" ${ed.splitMode === 'equal' ? 'selected' : ''}>平均分攤</option>
+              <option value="custom" ${ed.splitMode === 'custom' ? 'selected' : ''}>自訂金額比例</option>
+            </select>
+          </div>
+          <div><label class="field-label">消費日期</label><input class="field-input" id="exp-date" type="date" value="${escapeHtml(ed.date || todayStr)}" /></div>
+        </div>
+        <div>
+          <label class="field-label">${ed.splitMode === 'custom' ? '自訂分攤明細（格式：姓名:金額, 姓名2:金額，依原幣或比例計算）' : '參與分攤成員（逗號分隔）'}</label>
+          <input class="field-input" id="exp-split-input" placeholder="${ed.splitMode === 'custom' ? '例如：小明:600, 小華:400' : '例如：小明, 小華, 媽媽'}" value="${escapeHtml(defaultSplitInput)}" />
+        </div>
+        <div><label class="field-label">備註（選填）</label><input class="field-input" id="exp-notes" maxlength="200" placeholder="例如：含服務費、刷卡手續費另計" value="${escapeHtml(ed.notes)}" /></div>
+        <div><button type="submit" class="btn-primary">＋ 記一筆</button></div>
+      </form>
+
+      ${expenses.length === 0 ? '<div class="empty-box">還沒有記帳紀錄，輸入上面表單就能開始多幣別分帳並自動算出最簡結清！</div>' : expenses.map((exp) => {
+        const cat = EXPENSE_CATEGORIES[exp.category] || EXPENSE_CATEGORIES.other;
+        const amt = Number(exp.amount) || 0;
+        const rate = Number(exp.rateToBase || (exp.currency === 'TWD' ? 1 : 0)) || 0;
+        const twd = Math.round(amt * rate * 100) / 100;
+        const isCustom = exp.splitMode === 'custom' && exp.customShares && typeof exp.customShares === 'object';
+        const splitText = isCustom
+          ? `自訂：${Object.entries(exp.customShares).map(([k, v]) => `${k} ${v}`).join('、')}`
+          : `均分：${(Array.isArray(exp.participants) && exp.participants.length ? exp.participants : [exp.payer]).join('、')}`;
+        return `
+          <div class="expense-item-card">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+              <div style="min-width:0">
+                <strong>${cat.emoji} ${escapeHtml(exp.title)}</strong>
+                <div class="dest-tag">${escapeHtml(exp.date || '')} · 付款人：${escapeHtml(exp.payer || '未指定')} · ${escapeHtml(cat.label)}</div>
+                <div class="dest-tag">${escapeHtml(splitText)}</div>
+                ${exp.notes ? `<div class="dest-tag">${escapeHtml(exp.notes)}</div>` : ''}
+              </div>
+              <div style="display:flex;align-items:flex-start;gap:8px;flex-shrink:0">
+                <div style="text-align:right">
+                  <div style="font-weight:700;color:var(--text-main)">${escapeHtml(String(exp.currency || 'TWD').toUpperCase())} ${amt.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}</div>
+                  <div class="dest-tag">≈ NT$ ${twd.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}</div>
+                </div>
+                <button class="icon-btn" title="刪除" data-del-exp="${escapeHtml(exp.id)}">🗑</button>
+              </div>
+            </div>
+          </div>`;
+      }).join('')}`;
   } else {
     const ext = TRIP_EXTENSIONS.find((x) => x.id === state.activeTripTab);
     tabBody = `<div class="ext-slot-card"><span class="meta-tag meta-tag-person">預留擴充插槽 · 第二階段</span><h3 style="margin:8px 0 4px">${escapeHtml(ext?.label || '')}</h3><p class="dest-tag" style="margin:0">${escapeHtml(ext?.desc || '')}</p></div>`;
@@ -608,10 +778,11 @@ function renderModal() {
   if (!state.modal) return '';
   if (state.modal.kind === 'addSpot') {
     const d = state.placeDraft;
+    const isEditing = Boolean(state.modal.editingSpotId);
     return `
       <div class="modal-backdrop">
         <div class="modal-sheet">
-          <div class="modal-head"><h2 class="modal-title">收藏旅遊靈感</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          <div class="modal-head"><h2 class="modal-title">${isEditing ? '編輯旅遊靈感' : '收藏旅遊靈感'}</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
           <div class="mode-tabs">
             <button class="mode-tab ${d.mode === 'url' ? 'active' : ''}" data-spot-mode="url">🔗 貼網址／Maps</button>
             <button class="mode-tab ${d.mode === 'place' ? 'active' : ''}" data-spot-mode="place">📍 免金鑰搜地點</button>
@@ -639,7 +810,10 @@ function renderModal() {
                     <strong>${escapeHtml(r.name)}</strong><div class="dest-tag">${escapeHtml(r.display_name)}</div>
                   </button></li>`).join('')}</ul>` : ''}
               </div>` : ''}
-            ${d.hasCoords ? `<div class="banner-ok" style="margin-bottom:0">已綁定座標：${escapeHtml(d.address || `${d.lat.toFixed(4)}, ${d.lng.toFixed(4)}`)}</div>` : ''}
+            ${d.hasCoords ? `<div class="banner-ok" style="margin-bottom:0">
+              <span>已綁定座標：${escapeHtml(d.address || `${d.lat.toFixed(4)}, ${d.lng.toFixed(4)}`)}</span>
+              <button type="button" class="btn-secondary btn-sm" id="btn-clear-coords">清除座標</button>
+            </div>` : ''}
             <div><label class="field-label">靈感名稱 *</label><input class="field-input" id="draft-title" required maxlength="120" value="${escapeHtml(d.title)}" /></div>
             <div class="form-grid-2">
               <div><label class="field-label">目的地／區域</label><input class="field-input" id="draft-dest" maxlength="60" placeholder="例如：京都、台南" value="${escapeHtml(d.destination)}" /></div>
@@ -648,7 +822,7 @@ function renderModal() {
             <div><label class="field-label">推薦理由／備註</label><textarea class="field-textarea" id="draft-notes" maxlength="1000">${escapeHtml(d.notes)}</textarea></div>
             <div style="display:flex;justify-content:flex-end;gap:8px">
               <button type="button" class="btn-secondary" id="btn-cancel-modal">取消</button>
-              <button type="submit" class="btn-primary">加入靈感庫</button>
+              <button type="submit" class="btn-primary">${isEditing ? '儲存變更' : '加入靈感庫'}</button>
             </div>
           </form>
         </div>
@@ -963,7 +1137,11 @@ function persistLocal() {
 
 async function saveTripChanges(trip) {
   if (state.cfg.mode === 'cloud') {
-    await callCloudApi(state.cfg, 'saveTrip', { trip });
+    const res = await callCloudApi(state.cfg, 'saveTrip', { trip });
+    if ((trip.expenses || []).length > 0 && res && res.expensesSaved !== true) {
+      showBanner('error', '⚠️ 您的 Google Apps Script 尚未更新至 v2，分帳資料尚未寫入雲端試算表！請貼上最新 Code.gs 並點「部署 ➔ 管理部署作業 ➔ 鉛筆編輯 ➔ 版本選新版本 ➔ 部署」（網址不變）後再試。');
+      return;
+    }
   } else {
     persistLocal();
   }
@@ -1092,6 +1270,30 @@ function bindEvents() {
     });
   });
 
+  document.querySelectorAll('[data-edit-spot]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const spot = state.data.spots.find((s) => s.id === el.dataset.editSpot);
+      if (!spot) return;
+      state.placeDraft = {
+        title: spot.title || '',
+        destination: spot.destination || '',
+        category: spot.category || 'sight',
+        sourceUrl: spot.sourceUrl || '',
+        imageUrl: spot.imageUrl || '',
+        summary: spot.summary || '',
+        notes: spot.notes || '',
+        address: spot.address || '',
+        hasCoords: Boolean(spot.hasCoords),
+        lat: Number(spot.lat) || 0,
+        lng: Number(spot.lng) || 0,
+        mode: spot.sourceUrl ? 'url' : 'manual',
+      };
+      state.placeResults = [];
+      state.modal = { kind: 'addSpot', editingSpotId: spot.id };
+      render();
+    });
+  });
+
   document.querySelectorAll('[data-del-spot]').forEach((el) => {
     el.addEventListener('click', async () => {
       const spotId = el.dataset.delSpot;
@@ -1147,6 +1349,7 @@ function bindEvents() {
       days,
       checklist: [],
       logistics: [],
+      expenses: [],
     };
     try {
       if (state.cfg.mode === 'cloud') {
@@ -1192,6 +1395,14 @@ function bindEvents() {
       if (!day) return;
       day.stops = optimizeSingleDayRoute(day.stops);
       await saveTripChanges(activeTrip);
+    });
+    document.querySelectorAll('[data-lock-stop]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const stop = activeTrip.days[state.activeDayIdx]?.stops[Number(el.dataset.lockStop)];
+        if (!stop) return;
+        stop.locked = !stop.locked;
+        await saveTripChanges(activeTrip);
+      });
     });
     document.querySelectorAll('[data-move-stop]').forEach((el) => {
       el.addEventListener('click', async () => {
@@ -1367,6 +1578,182 @@ function bindEvents() {
         }
       });
     });
+
+    // Expenses bindings
+    const syncExpDraftFromDom = () => {
+      const titleEl = document.getElementById('exp-title');
+      if (!titleEl) return;
+      state.expenseDraft.title = titleEl.value;
+      state.expenseDraft.category = document.getElementById('exp-cat')?.value || 'food';
+      state.expenseDraft.amount = document.getElementById('exp-amount')?.value || '';
+      state.expenseDraft.currency = document.getElementById('exp-currency')?.value || 'TWD';
+      state.expenseDraft.rateToBase = document.getElementById('exp-rate')?.value || '1';
+      state.expenseDraft.payer = document.getElementById('exp-payer')?.value || '';
+      state.expenseDraft.splitMode = document.getElementById('exp-split-mode')?.value || 'equal';
+      state.expenseDraft.splitInput = document.getElementById('exp-split-input')?.value || '';
+      state.expenseDraft.date = document.getElementById('exp-date')?.value || '';
+      state.expenseDraft.notes = document.getElementById('exp-notes')?.value || '';
+    };
+
+    document.getElementById('exp-currency')?.addEventListener('change', async (e) => {
+      syncExpDraftFromDom();
+      const code = e.target.value;
+      state.expenseDraft.currency = code;
+      if (code === 'TWD') {
+        state.expenseDraft.rateToBase = '1';
+        state.expenseDraft.fxStatus = '';
+        render();
+        return;
+      }
+      state.expenseDraft.fxStatus = `正在查詢 ${code} 即時匯率...`;
+      render();
+      try {
+        const res = await fetchLiveRateToTwd(code);
+        state.expenseDraft.rateToBase = String(res.rate);
+        state.expenseDraft.fxStatus = `已套用即時匯率：1 ${code} ≈ ${res.rate} TWD`;
+      } catch (err) {
+        state.expenseDraft.fxStatus = err instanceof Error ? err.message : '匯率查詢失敗，請手動輸入。';
+      }
+      render();
+    });
+
+    document.getElementById('exp-split-mode')?.addEventListener('change', (e) => {
+      syncExpDraftFromDom();
+      state.expenseDraft.splitMode = e.target.value;
+      state.expenseDraft.splitInput = '';
+      render();
+    });
+
+    document.getElementById('btn-fetch-fx')?.addEventListener('click', async () => {
+      syncExpDraftFromDom();
+      const code = state.expenseDraft.currency || 'TWD';
+      state.expenseDraft.fxStatus = `正在查詢 ${code} 即時匯率...`;
+      render();
+      try {
+        const res = await fetchLiveRateToTwd(code);
+        state.expenseDraft.rateToBase = String(res.rate);
+        state.expenseDraft.fxStatus = code === 'TWD'
+          ? '基準幣別為新台幣，匯率固定為 1。'
+          : `已更新即時匯率：1 ${code} ≈ ${res.rate} TWD`;
+      } catch (err) {
+        state.expenseDraft.fxStatus = err instanceof Error ? err.message : '匯率查詢失敗，請手動輸入。';
+      }
+      render();
+    });
+
+    document.getElementById('form-add-exp')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      syncExpDraftFromDom();
+      const title = state.expenseDraft.title.trim();
+      const amount = Number(state.expenseDraft.amount);
+      const currency = String(state.expenseDraft.currency || 'TWD').toUpperCase();
+      const rateToBase = currency === 'TWD' ? 1 : Number(state.expenseDraft.rateToBase);
+      const payer = state.expenseDraft.payer.trim() || state.cfg.displayName || '我';
+      const splitMode = state.expenseDraft.splitMode === 'custom' ? 'custom' : 'equal';
+      if (!title || !Number.isFinite(amount) || amount <= 0) {
+        showBanner('error', '請輸入有效的消費項目與大於 0 的金額。');
+        return;
+      }
+      if (!Number.isFinite(rateToBase) || rateToBase <= 0) {
+        showBanner('error', '請輸入大於 0 的匯率（折合台幣）。');
+        return;
+      }
+
+      let participants = [payer];
+      let customShares = null;
+      if (splitMode === 'custom') {
+        const parsed = parseCustomShares(state.expenseDraft.splitInput);
+        if (!parsed.ok) {
+          showBanner('error', parsed.error);
+          return;
+        }
+        customShares = parsed.shares;
+        participants = Object.keys(customShares);
+      } else {
+        const parsedList = parseParticipantsList(state.expenseDraft.splitInput);
+        participants = parsedList.length > 0 ? parsedList : [payer];
+      }
+
+      const newExp = {
+        id: createLocalId('exp'),
+        title,
+        category: state.expenseDraft.category || 'food',
+        amount,
+        currency,
+        rateToBase,
+        payer,
+        splitMode,
+        participants,
+        customShares,
+        date: state.expenseDraft.date || new Date().toISOString().slice(0, 10),
+        notes: state.expenseDraft.notes.trim(),
+      };
+      activeTrip.expenses = [...(Array.isArray(activeTrip.expenses) ? activeTrip.expenses : []), newExp];
+      state.expenseDraft = {
+        ...state.expenseDraft,
+        title: '',
+        amount: '',
+        notes: '',
+        fxStatus: '',
+      };
+      try {
+        await saveTripChanges(activeTrip);
+      } catch (err) {
+        activeTrip.expenses = activeTrip.expenses.filter((x) => x.id !== newExp.id);
+        showBanner('error', err instanceof Error ? err.message : '儲存分帳失敗。');
+      }
+    });
+
+    document.querySelectorAll('[data-del-exp]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const prev = Array.isArray(activeTrip.expenses) ? activeTrip.expenses : [];
+        activeTrip.expenses = prev.filter((x) => x.id !== el.dataset.delExp);
+        try {
+          await saveTripChanges(activeTrip);
+        } catch (err) {
+          activeTrip.expenses = prev;
+          showBanner('error', err instanceof Error ? err.message : '刪除分帳失敗。');
+        }
+      });
+    });
+
+    document.getElementById('btn-export-exp-csv')?.addEventListener('click', () => {
+      const expenses = Array.isArray(activeTrip.expenses) ? activeTrip.expenses : [];
+      if (expenses.length === 0) return;
+      const summary = calculateExpenseSummary(expenses);
+      const csv = buildExpensesCsv(activeTrip.title, expenses, summary);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(activeTrip.title || 'trip').replace(/[\\/:*?"<>|]+/g, '_')}_分帳明細.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showBanner('ok', '已匯出防公式注入 CSV 分帳明細！');
+    });
+
+    document.getElementById('btn-copy-settlement')?.addEventListener('click', async () => {
+      const expenses = Array.isArray(activeTrip.expenses) ? activeTrip.expenses : [];
+      const summary = calculateExpenseSummary(expenses);
+      const lines = [
+        `【${activeTrip.title}】分帳結清明細`,
+        `全團總花費：NT$ ${summary.totalBase.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}`,
+        '',
+        '最簡結清轉帳建議：',
+        ...(summary.transfers.length === 0
+          ? ['帳務已打平，無須轉帳。']
+          : summary.transfers.map((tr) => `- ${tr.from} ➔ 轉給 ${tr.to}：NT$ ${tr.amount.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}`)),
+      ];
+      const text = lines.join('\n');
+      try {
+        await navigator.clipboard.writeText(text);
+        showBanner('ok', '已複製結清明細，可直接貼到 LINE 群組！');
+      } catch {
+        showBanner('ok', text);
+      }
+    });
   }
 
   // Modal bindings
@@ -1455,25 +1842,83 @@ function bindEvents() {
     });
   });
 
+  document.getElementById('btn-clear-coords')?.addEventListener('click', () => {
+    state.placeDraft.hasCoords = false;
+    state.placeDraft.lat = 0;
+    state.placeDraft.lng = 0;
+    state.placeDraft.address = '';
+    render();
+  });
+
   document.getElementById('form-add-spot')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const d = state.placeDraft;
+    const editingId = state.modal?.editingSpotId || '';
+    const title = document.getElementById('draft-title').value.trim();
+    const destination = document.getElementById('draft-dest').value.trim() || '未分類地區';
+    const category = document.getElementById('draft-cat').value;
+    const sourceUrl = sanitizeHttpUrl(d.sourceUrl);
+    const imageUrl = sanitizeHttpUrl(d.imageUrl);
+    const summary = d.summary || '';
+    const notes = document.getElementById('draft-notes').value.trim();
+    const address = d.address || '';
+    const hasCoords = Boolean(d.hasCoords);
+    const lat = hasCoords ? Number(d.lat) : 0;
+    const lng = hasCoords ? Number(d.lng) : 0;
+
+    if (editingId) {
+      const target = state.data.spots.find((s) => s.id === editingId);
+      if (!target) return;
+      const updated = {
+        ...target,
+        title,
+        destination,
+        category,
+        sourceUrl,
+        imageUrl,
+        summary,
+        notes,
+        address,
+        hasCoords,
+        lat,
+        lng,
+      };
+      try {
+        if (state.cfg.mode === 'cloud') {
+          await callCloudApi(state.cfg, 'updateSpot', { spotId: editingId, spot: updated });
+        }
+        Object.assign(target, updated);
+        persistLocal();
+        state.modal = null;
+        showBanner('ok', `已更新靈感「${title}」。`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '更新靈感失敗。';
+        state.modal = null;
+        if (msg.includes('updateSpot') || msg.includes('不支援的操作指令')) {
+          showBanner('error', '您目前的 Apps Script 尚未更新至 v2，暫不支援編輯靈感。請將最新 Code.gs 貼回 Apps Script，點「部署 ➔ 管理部署作業 ➔ 鉛筆編輯 ➔ 版本選新版本 ➔ 部署」（網址不會變）即可使用！');
+        } else {
+          showBanner('error', msg);
+        }
+      }
+      return;
+    }
+
     const spot = {
       id: createLocalId('spt'),
       circleId: state.activeCircleId,
       authorName: state.cfg.displayName || '我',
       authorId: getActorId(),
-      title: document.getElementById('draft-title').value.trim(),
-      destination: document.getElementById('draft-dest').value.trim() || '未分類地區',
-      category: document.getElementById('draft-cat').value,
-      sourceUrl: sanitizeHttpUrl(d.sourceUrl),
-      imageUrl: sanitizeHttpUrl(d.imageUrl),
-      summary: d.summary || '',
-      notes: document.getElementById('draft-notes').value.trim(),
-      address: d.address || '',
-      hasCoords: Boolean(d.hasCoords),
-      lat: d.hasCoords ? Number(d.lat) : 0,
-      lng: d.hasCoords ? Number(d.lng) : 0,
+      title,
+      destination,
+      category,
+      sourceUrl,
+      imageUrl,
+      summary,
+      notes,
+      address,
+      hasCoords,
+      lat,
+      lng,
       voterIds: [getActorId()],
       voteCount: 1,
     };
