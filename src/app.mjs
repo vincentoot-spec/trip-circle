@@ -2,14 +2,14 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222f';
+} from './securityUtils.mjs?v=20261222g';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261222f';
+} from './tripScheduler.mjs?v=20261222g';
 import {
   callCloudApi,
   createLocalId,
@@ -18,14 +18,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222f';
+} from './apiClient.mjs?v=20261222g';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222f';
+} from './extensions.mjs?v=20261222g';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -34,7 +34,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222f';
+} from './expenseSplitter.mjs?v=20261222g';
 import {
   addDaysIso,
   buildGeocodeQueries,
@@ -50,17 +50,17 @@ import {
   getDayColor,
   isGeocodableStop,
   searchNominatimPlaces,
-} from './tripTools.mjs?v=20261222f';
+} from './tripTools.mjs?v=20261222g';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261222f';
+} from './smartClassifier.mjs?v=20261222g';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261222f';
+} from './itineraryImporter.mjs?v=20261222g';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -1158,7 +1158,7 @@ function renderPlannerView() {
                       ${st.hasCoords ? `<p class="stop-address">📍 ${escapeHtml(st.address || `${Number(st.lat).toFixed(4)}, ${Number(st.lng).toFixed(4)}`)}</p>` : (st.address ? `<p class="stop-address">${escapeHtml(st.address)}</p>` : '')}
                       ${st.notes && st.notes !== st.address ? `<p class="stop-notes-inline">${escapeHtml(st.notes)}</p>` : ''}
                     </div>
-                    <div style="display:flex;gap:2px">
+                    <div class="stop-actions">
                       <button class="icon-btn ${st.hasCoords ? 'is-located' : ''}" title="${st.hasCoords ? '已定位（點此重新搜尋或調整座標）' : '依名稱定位或搜尋地點'}" data-locate-stop="${sIdx}">📍</button>
                       <button class="icon-btn ${st.locked ? 'is-locked' : ''}" title="${st.locked ? '已鎖定（點此解鎖）' : '鎖定位置（順路排序時不移動）'}" data-lock-stop="${sIdx}">${st.locked ? '🔒' : '🔓'}</button>
                       <button class="icon-btn" data-move-stop="${sIdx}:-1" ${sIdx === 0 ? 'disabled' : ''}>↑</button>
