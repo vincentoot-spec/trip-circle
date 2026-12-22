@@ -652,8 +652,11 @@ export function parseAgencyItineraryText(rawInput, options = {}) {
         });
         if (details.hotelName) hotelNights.push({ dayNum: block.startDay, name: details.hotelName });
 
-        const returnFlight = flightByDay.get(block.startDay)?.[0]
-          || flightByDay.get(block.endDay)?.[0]
+        const startDayFlights = flightByDay.get(block.startDay) || [];
+        const endDayFlights = flightByDay.get(block.endDay) || [];
+        const returnFlight =
+          endDayFlights[endDayFlights.length - 1]
+          || startDayFlights[startDayFlights.length - 1]
           || '';
         for (let d = block.startDay + 1; d <= block.endDay; d += 1) {
           dayMap.set(d, {

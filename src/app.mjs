@@ -2,14 +2,14 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222d';
+} from './securityUtils.mjs?v=20261222e';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261222d';
+} from './tripScheduler.mjs?v=20261222e';
 import {
   callCloudApi,
   createLocalId,
@@ -18,14 +18,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222d';
+} from './apiClient.mjs?v=20261222e';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222d';
+} from './extensions.mjs?v=20261222e';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -34,7 +34,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222d';
+} from './expenseSplitter.mjs?v=20261222e';
 import {
   addDaysIso,
   buildTripIcs,
@@ -45,17 +45,17 @@ import {
   getCachedDayWeather,
   getCachedOsrmRoute,
   getDayColor,
-} from './tripTools.mjs?v=20261222d';
+} from './tripTools.mjs?v=20261222e';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261222d';
+} from './smartClassifier.mjs?v=20261222e';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261222d';
+} from './itineraryImporter.mjs?v=20261222e';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 

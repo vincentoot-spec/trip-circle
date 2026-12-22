@@ -530,6 +530,7 @@ test('parseAgencyItineraryText parses Hillmont Camino 15-day tour with flights, 
   assert.ok(day5.stops[0].transportNote.includes('21.2km'));
 
   // Verify policy clauses did not pollute days and JSON fits comfortably in Google Sheet cell
+  assert.ok(res.days[14].stops[0].transportNote.includes('TK1860'));
   assert.ok(!res.days.some((d) => d.dayNumber > 15));
   assert.ok(JSON.stringify(res.days).length < 40000);
 });

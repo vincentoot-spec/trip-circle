@@ -59,6 +59,7 @@ a:hover {
   display: flex;
   flex-direction: column;
   padding-bottom: 84px;
+  overflow-x: clip;
 }
 
 .top-header {
@@ -413,6 +414,8 @@ a:hover {
   border-radius: var(--radius-md);
   padding: 16px;
   box-shadow: var(--shadow-sm);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .spots-grid {
@@ -525,15 +528,23 @@ a:hover {
 
 .planner-layout {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
+}
+
+.planner-layout > * {
+  min-width: 0;
 }
 
 .day-tab-strip {
   display: flex;
-  gap: 8px;
-  overflow-x: auto;
-  padding-bottom: 6px;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  max-height: 144px;
+  overflow-y: auto;
+  padding: 2px 2px 6px;
   margin-bottom: 12px;
 }
 
@@ -541,10 +552,10 @@ a:hover {
   border: 1px solid var(--border-soft);
   background: var(--bg-subtle);
   color: var(--text-muted);
-  padding: 7px 14px;
+  padding: 6px 11px;
   border-radius: var(--radius-sm);
   font-weight: 600;
-  font-size: 0.86rem;
+  font-size: 0.84rem;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -559,6 +570,8 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .stop-row {
@@ -568,6 +581,8 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .stop-row-head {
@@ -599,12 +614,14 @@ a:hover {
 .stop-title {
   margin: 0 0 2px;
   font-size: 0.98rem;
+  overflow-wrap: anywhere;
 }
 
 .stop-address {
   margin: 0;
   font-size: 0.82rem;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 .stop-controls-row {
@@ -615,7 +632,8 @@ a:hover {
 }
 
 .time-input {
-  width: 110px;
+  width: 138px;
+  flex-shrink: 0;
   padding: 5px 8px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
@@ -1453,7 +1471,7 @@ a:hover {
     grid-template-columns: repeat(3, 1fr);
   }
   .planner-layout {
-    grid-template-columns: 1.05fr 0.95fr;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
     align-items: start;
   }
   .leaflet-box {
