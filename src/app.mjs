@@ -2,11 +2,11 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222a';
+} from './securityUtils.mjs?v=20261222b';
 import {
   generateSmartSchedule,
   optimizeSingleDayRoute,
-} from './tripScheduler.mjs?v=20261222a';
+} from './tripScheduler.mjs?v=20261222b';
 import {
   callCloudApi,
   createLocalId,
@@ -15,14 +15,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222a';
+} from './apiClient.mjs?v=20261222b';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222a';
+} from './extensions.mjs?v=20261222b';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -31,7 +31,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222a';
+} from './expenseSplitter.mjs?v=20261222b';
 import {
   addDaysIso,
   buildTripIcs,
@@ -42,7 +42,24 @@ import {
   getCachedDayWeather,
   getCachedOsrmRoute,
   getDayColor,
-} from './tripTools.mjs?v=20261222a';
+} from './tripTools.mjs?v=20261222b';
+import {
+  autoClassifySpot,
+  classifyCategory,
+  detectDestination,
+  extractUrlAndNote,
+  reverseGeocodeDestination,
+} from './smartClassifier.mjs?v=20261222b';
+
+const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
+
+function loadElderMode() {
+  try {
+    return localStorage.getItem(ELDER_MODE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 const state = {
   cfg: loadConfig(),
@@ -56,6 +73,9 @@ const state = {
   mapScope: 'day',
   routeProfile: 'driving',
   filterCat: 'all',
+  filterDest: 'all',
+  quickSaving: false,
+  elderMode: loadElderMode(),
   sortBy: 'votes',
   banner: null,
   modal: null,
@@ -549,7 +569,21 @@ function renderPublicGuideView() {
 
 function renderSpotsView() {
   const activeCircle = state.data.circles.find((c) => c.id === state.activeCircleId) || null;
-  let spots = state.data.spots.filter((s) => s.circleId === state.activeCircleId);
+  const circleSpotsAll = state.data.spots.filter((s) => s.circleId === state.activeCircleId);
+  const destCountMap = new Map();
+  for (const s of circleSpotsAll) {
+    const dest = String(s.destination || '待分類地區').trim() || '待分類地區';
+    destCountMap.set(dest, (destCountMap.get(dest) || 0) + 1);
+  }
+  const destOptions = [...destCountMap.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hant'));
+  if (state.filterDest !== 'all' && !destCountMap.has(state.filterDest)) {
+    state.filterDest = 'all';
+  }
+
+  let spots = circleSpotsAll;
+  if (state.filterDest !== 'all') {
+    spots = spots.filter((s) => (String(s.destination || '待分類地區').trim() || '待分類地區') === state.filterDest);
+  }
   if (state.filterCat !== 'all') spots = spots.filter((s) => s.category === state.filterCat);
   if (state.sortBy === 'votes') spots = [...spots].sort((a, b) => (b.voteCount || 0) - (a.voteCount || 0));
   const actorId = getActorId();
@@ -580,9 +614,34 @@ function renderSpotsView() {
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn-secondary btn-sm" id="btn-edit-circle">✏️ 編輯圈子</button>
             <button class="btn-danger-ghost btn-sm" id="btn-del-circle">🗑 刪除圈子</button>
-            ${spots.length > 0 ? '<button class="btn-ghost btn-sm" id="btn-go-planner">✨ 排成出遊計畫</button>' : ''}
+            ${circleSpotsAll.length > 0 ? '<button class="btn-ghost btn-sm" id="btn-go-planner">✨ 排成出遊計畫</button>' : ''}
           </div>
         </div>
+      </div>
+
+      <section class="quick-paste-card">
+        <h3 style="margin:0;font-size:1.02rem;color:var(--primary)">⚡ 貼網址一鍵秒存（自動分地區與類別）</h3>
+        <form id="form-quick-paste" class="quick-paste-form">
+          <textarea
+            class="quick-paste-input"
+            id="quick-paste-input"
+            rows="2"
+            placeholder="直接貼上網址，或整段 LINE 分享訊息（含介紹文字＋網址也行）..."
+          ></textarea>
+          <button type="submit" class="btn-primary" id="btn-quick-save" ${state.quickSaving ? 'disabled' : ''}>
+            ${state.quickSaving ? '⏳ 自動分析中...' : '⚡ 一鍵儲存並分類'}
+          </button>
+        </form>
+        <p class="dest-tag" style="margin:6px 0 0">支援部落格、新聞、YouTube、Google Maps 與 LINE 訊息（偶爾分類不準隨時可按卡片 ✏️ 修改）。</p>
+      </section>` : ''}
+
+    ${destOptions.length > 0 ? `
+      <div class="dest-filter-bar">
+        <span class="dest-tag" style="font-weight:600">📍 地區：</span>
+        <button class="filter-pill ${state.filterDest === 'all' ? 'active' : ''}" data-dest="all">全部地區（${circleSpotsAll.length}）</button>
+        ${destOptions.map(([dest, count]) => `
+          <button class="filter-pill ${state.filterDest === dest ? 'active' : ''}" data-dest="${escapeHtml(dest)}">${escapeHtml(dest)}（${count}）</button>
+        `).join('')}
       </div>` : ''}
 
     <div class="filter-bar">
@@ -1334,7 +1393,7 @@ function render() {
   }
 
   root.innerHTML = `
-    <div class="app-shell">
+    <div class="app-shell ${state.elderMode ? 'elder-mode' : ''}">
       <header class="top-header">
         <div class="top-header-inner">
           <div class="brand-group" id="brand-home">
@@ -1349,6 +1408,7 @@ function render() {
             <button class="nav-pill ${state.view === 'trips' ? 'active' : ''}" data-view="trips">出遊計畫</button>
           </nav>
           <div class="header-actions">
+            <button class="btn-secondary btn-sm ${state.elderMode ? 'btn-elder-active' : ''}" id="btn-toggle-elder" aria-pressed="${state.elderMode ? 'true' : 'false'}">${state.elderMode ? '👴 大字開啟' : '👴 大字'}</button>
             <button class="btn-secondary btn-sm" id="btn-open-help" aria-label="操作使用說明">📖 說明</button>
             ${state.cfg.mode === 'cloud' ? '<button class="btn-secondary btn-sm" id="btn-sync-now">同步</button>' : ''}
             <button class="btn-ghost btn-sm" id="btn-open-settings">${state.cfg.mode === 'cloud' ? '雲端設定' : '連線試算表'}</button>
@@ -1417,6 +1477,15 @@ function bindEvents() {
     state.banner = null;
     render();
   });
+  document.getElementById('btn-toggle-elder')?.addEventListener('click', () => {
+    state.elderMode = !state.elderMode;
+    try {
+      localStorage.setItem(ELDER_MODE_KEY, state.elderMode ? '1' : '0');
+    } catch {
+      // Ignore storage quota errors
+    }
+    render();
+  });
   document.getElementById('btn-open-help')?.addEventListener('click', () => {
     state.modal = { kind: 'help', tab: 'quick' };
     render();
@@ -1442,6 +1511,7 @@ function bindEvents() {
   document.querySelectorAll('[data-select-circle]').forEach((el) => {
     el.addEventListener('click', () => {
       state.activeCircleId = el.dataset.selectCircle;
+      state.filterDest = 'all';
       ensureSelections();
       render();
     });
@@ -1489,6 +1559,67 @@ function bindEvents() {
     } catch {
       showBanner('ok', url);
     }
+  });
+
+  document.getElementById('form-quick-paste')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (state.quickSaving) return;
+    const raw = document.getElementById('quick-paste-input')?.value.trim() || '';
+    const { url, textWithoutUrl } = extractUrlAndNote(raw);
+    if (!url && !textWithoutUrl) {
+      showBanner('error', '請先貼上網址或旅遊分享文字再點一鍵儲存。');
+      return;
+    }
+
+    state.quickSaving = true;
+    render();
+    try {
+      let coords = url ? extractCoordsFromMapUrl(url) : null;
+      let meta = null;
+      if (url && state.cfg.mode === 'cloud') {
+        try {
+          const res = await callCloudApi(state.cfg, 'unfurlUrl', { url });
+          meta = res.meta || null;
+          if (!coords && meta?.finalUrl) {
+            coords = extractCoordsFromMapUrl(meta.finalUrl);
+          }
+        } catch {
+          // Graceful fallback when target site blocks scraping or backend is older
+        }
+      }
+      const reverseGeo = coords ? await reverseGeocodeDestination(coords.lat, coords.lng) : null;
+      const classified = autoClassifySpot({ rawInput: raw, meta, coords, reverseGeo });
+      const spot = {
+        id: createLocalId('spt'),
+        circleId: state.activeCircleId,
+        authorName: state.cfg.displayName || '我',
+        authorId: getActorId(),
+        ...classified,
+        voterIds: [getActorId()],
+        voteCount: 1,
+      };
+      if (state.cfg.mode === 'cloud') {
+        const res = await callCloudApi(state.cfg, 'addSpot', { spot });
+        spot.id = res.id;
+      }
+      state.data.spots.push(spot);
+      persistLocal();
+      state.filterDest = 'all';
+      state.filterCat = 'all';
+      state.quickSaving = false;
+      const catLabel = CATEGORY_META[spot.category]?.label || '景點';
+      showBanner('ok', `✅ 已自動收錄「${spot.title}」➔ 【${spot.destination} · ${catLabel}】（若需微調可點卡片上的 ✏️）`);
+    } catch (err) {
+      state.quickSaving = false;
+      showBanner('error', err instanceof Error ? err.message : '一鍵儲存失敗，請稍後再試。');
+    }
+  });
+
+  document.querySelectorAll('[data-dest]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.filterDest = el.dataset.dest;
+      render();
+    });
   });
 
   document.querySelectorAll('[data-cat]').forEach((el) => {
@@ -2081,26 +2212,43 @@ function bindEvents() {
 
   document.getElementById('btn-parse-url')?.addEventListener('click', async () => {
     const raw = document.getElementById('draft-url').value.trim();
-    const safe = sanitizeHttpUrl(raw);
+    const { url: safe, textWithoutUrl } = extractUrlAndNote(raw);
     if (!safe) return showBanner('error', '請輸入有效的 http:// 或 https:// 網址。');
     state.placeDraft.sourceUrl = safe;
-    const coords = extractCoordsFromMapUrl(safe);
-    if (coords) {
-      state.placeDraft.hasCoords = true;
-      state.placeDraft.lat = coords.lat;
-      state.placeDraft.lng = coords.lng;
-      state.placeDraft.address = `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
-    }
+    let coords = extractCoordsFromMapUrl(safe);
+    let finalUrl = safe;
     if (state.cfg.mode === 'cloud') {
       try {
         const res = await callCloudApi(state.cfg, 'unfurlUrl', { url: safe });
         if (res.meta?.title) state.placeDraft.title = res.meta.title;
         if (res.meta?.summary) state.placeDraft.summary = res.meta.summary;
         if (res.meta?.imageUrl) state.placeDraft.imageUrl = res.meta.imageUrl;
+        if (res.meta?.finalUrl) finalUrl = res.meta.finalUrl;
+        if (!coords && res.meta?.finalUrl) {
+          coords = extractCoordsFromMapUrl(res.meta.finalUrl);
+        }
       } catch {
         // Fallback to manual title
       }
     }
+    let reverseGeo = null;
+    if (coords) {
+      reverseGeo = await reverseGeocodeDestination(coords.lat, coords.lng);
+      state.placeDraft.hasCoords = true;
+      state.placeDraft.lat = coords.lat;
+      state.placeDraft.lng = coords.lng;
+      state.placeDraft.address = reverseGeo?.address || `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
+    }
+    const combinedText = `${state.placeDraft.title}\n${state.placeDraft.summary}\n${textWithoutUrl}\n${reverseGeo?.address || ''}`;
+    if (!state.placeDraft.destination) {
+      const detected = (reverseGeo?.destination && reverseGeo.destination !== '待分類地區')
+        ? reverseGeo.destination
+        : detectDestination(combinedText, finalUrl);
+      if (detected && detected !== '待分類地區') {
+        state.placeDraft.destination = detected;
+      }
+    }
+    state.placeDraft.category = classifyCategory(combinedText, finalUrl);
     render();
   });
 

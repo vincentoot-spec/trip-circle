@@ -25,6 +25,12 @@ import {
   describeWmoWeatherCode,
   formatDurationMins,
 } from '../src/tripTools.mjs';
+import {
+  autoClassifySpot,
+  classifyCategory,
+  detectDestination,
+  extractUrlAndNote,
+} from '../src/smartClassifier.mjs';
 
 test('Formula injection defense neutralizes dangerous spreadsheet prefixes', () => {
   assert.equal(sanitizeSheetCell('=IMPORTXML("https://evil.example","//a")'), "'=IMPORTXML(\"https://evil.example\",\"//a\")");
@@ -269,4 +275,56 @@ test('computeFallbackLegs and formatDurationMins estimate multi-stop distances a
   assert.equal(formatDurationMins(25 * 60), '約 25 分鐘');
   assert.equal(formatDurationMins(120 * 60), '約 2 小時');
   assert.equal(formatDurationMins(95 * 60), '約 1 小時 35 分');
+});
+
+test('extractUrlAndNote extracts URLs from messy LINE messages and strips trailing punctuation', () => {
+  const parsed = extractUrlAndNote('• 這家超適合長輩！\nhttps://example.com/kyoto-lunch。記得提前訂位');
+  assert.equal(parsed.url, 'https://example.com/kyoto-lunch');
+  assert.equal(parsed.suggestedTitle, '這家超適合長輩！');
+  assert.ok(parsed.textWithoutUrl.includes('記得提前訂位'));
+
+  const blocked = extractUrlAndNote('javascript:alert(1)');
+  assert.equal(blocked.url, '');
+});
+
+test('detectDestination and classifyCategory match Spain, Japan, and Taiwan travel examples accurately', () => {
+  assert.equal(detectDestination('西班牙聖雅各朝聖之路 15天 - 丘山行'), '西班牙');
+  assert.equal(classifyCategory('西班牙聖雅各朝聖之路 15天行程'), 'experience');
+
+  assert.equal(detectDestination('京都嵐山必吃拉麵老店'), '京都');
+  assert.equal(classifyCategory('京都嵐山必吃拉麵老店'), 'food');
+
+  assert.equal(detectDestination('箱根溫泉飯店推薦', 'https://www.booking.com/hotel/jp/hakone.html'), '箱根');
+  assert.equal(classifyCategory('箱根溫泉飯店推薦', 'https://www.booking.com/hotel/jp/hakone.html'), 'stay');
+
+  assert.equal(detectDestination('台南安平伴手禮必買'), '台南');
+  assert.equal(classifyCategory('台南安平伴手禮必買'), 'shopping');
+
+  assert.equal(detectDestination('清水寺風景打卡'), '待分類地區');
+  assert.equal(classifyCategory('清水寺風景打卡'), 'sight');
+});
+
+test('autoClassifySpot prioritizes reverse geocode and falls back to LINE text when scraping fails', () => {
+  const fromGeo = autoClassifySpot({
+    rawInput: 'https://maps.google.com/?q=35.0116,135.7681',
+    meta: { title: '京都錦市場美食' },
+    coords: { lat: 35.0116, lng: 135.7681 },
+    reverseGeo: { destination: '京都', address: '日本京都府京都市中京區' },
+  });
+  assert.equal(fromGeo.destination, '京都');
+  assert.equal(fromGeo.category, 'food');
+  assert.equal(fromGeo.hasCoords, true);
+  assert.equal(fromGeo.address, '日本京都府京都市中京區');
+
+  const fromLine = autoClassifySpot({
+    rawInput: '【朋友推薦】花蓮太魯閣超平緩步道\nhttps://www.facebook.com/share/p/abc123/\n適合帶爸媽慢慢走',
+    meta: null,
+    coords: null,
+    reverseGeo: null,
+  });
+  assert.equal(fromLine.title, '【朋友推薦】花蓮太魯閣超平緩步道');
+  assert.equal(fromLine.destination, '花蓮');
+  assert.equal(fromLine.category, 'experience');
+  assert.ok(fromLine.notes.includes('適合帶爸媽慢慢走'));
+  assert.equal(fromLine.hasCoords, false);
 });

@@ -954,6 +954,7 @@ function handleUnfurlUrl(rawUrl) {
         title: sanitizeCell(title, 120),
         summary: sanitizeCell(summary, 400),
         imageUrl: imageUrl,
+        finalUrl: sanitizeHttpUrl(current),
       },
     };
   } catch (e) {
