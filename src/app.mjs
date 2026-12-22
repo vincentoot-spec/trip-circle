@@ -2,14 +2,14 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222c';
+} from './securityUtils.mjs?v=20261222d';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261222c';
+} from './tripScheduler.mjs?v=20261222d';
 import {
   callCloudApi,
   createLocalId,
@@ -18,14 +18,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222c';
+} from './apiClient.mjs?v=20261222d';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222c';
+} from './extensions.mjs?v=20261222d';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -34,7 +34,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222c';
+} from './expenseSplitter.mjs?v=20261222d';
 import {
   addDaysIso,
   buildTripIcs,
@@ -45,14 +45,17 @@ import {
   getCachedDayWeather,
   getCachedOsrmRoute,
   getDayColor,
-} from './tripTools.mjs?v=20261222c';
+} from './tripTools.mjs?v=20261222d';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261222c';
+} from './smartClassifier.mjs?v=20261222d';
+import {
+  parseAgencyItineraryText,
+} from './itineraryImporter.mjs?v=20261222d';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -93,6 +96,15 @@ const state = {
     showOtherSpots: false,
     titleTouched: false,
     destTouched: false,
+  },
+  tourImport: {
+    wizardMode: 'spots', // 'spots' | 'import'
+    url: '',
+    rawText: '',
+    loading: false,
+    status: '',
+    statusType: 'info',
+    parsed: null,
   },
   placeResults: [],
   placeDraft: {
@@ -243,7 +255,7 @@ async function syncReconciledTrips(changedTrips) {
   }
 }
 
-function openTripWizard(scopeDest = 'all') {
+function openTripWizard(scopeDest = 'all', wizardMode = 'spots') {
   const activeCircle = state.data.circles.find((c) => c.id === state.activeCircleId) || null;
   const circleSpots = [...state.data.spots]
     .filter((s) => s.circleId === state.activeCircleId)
@@ -263,6 +275,8 @@ function openTripWizard(scopeDest = 'all') {
     titleTouched: false,
     destTouched: false,
   };
+  state.tourImport.wizardMode = wizardMode === 'import' ? 'import' : 'spots';
+  state.tourImport.status = '';
   state.view = 'trips';
   state.creatingTrip = true;
   render();
@@ -768,6 +782,8 @@ function renderPlannerView() {
 
   if (state.creatingTrip || !activeTrip) {
     const td = state.tripDraft;
+    const ti = state.tourImport;
+    const isImportMode = ti.wizardMode === 'import';
     const scopeDest = td.scopeDest || 'all';
     const primarySpots = scopeDest !== 'all'
       ? circleSpots.filter((s) => (String(s.destination || '待分類地區').trim() || '待分類地區') === scopeDest)
@@ -777,6 +793,7 @@ function renderPlannerView() {
     const otherDestPreview = [...new Set(otherSpots.map((s) => String(s.destination || '待分類地區').trim() || '待分類地區'))]
       .slice(0, 3)
       .join('、');
+    const urlSpots = circleSpots.filter((s) => sanitizeHttpUrl(s.sourceUrl)).slice(0, 6);
 
     const fallbackSmart = (!td.title && !td.titleTouched) || (!td.destination && !td.destTouched)
       ? buildSmartTripDraft(
@@ -798,15 +815,72 @@ function renderPlannerView() {
       </label>`;
     };
 
-    return `
-      <div class="card-panel">
-        <div class="section-bar">
+    const parsed = ti.parsed && ti.parsed.ok ? ti.parsed : null;
+    const statusBox = ti.status
+      ? `<div class="${ti.statusType === 'ok' ? 'banner-ok' : ti.statusType === 'error' ? 'banner-alert' : 'import-status-info'}" style="margin:0">${escapeHtml(ti.status)}</div>`
+      : '';
+
+    const wizardBody = isImportMode
+      ? `
+        <div class="form-stack">
+          ${urlSpots.length > 0 ? `
+            <div>
+              <span class="field-label">從目前旅遊圈快速帶入已收藏連結：</span>
+              <div class="import-quick-chips">
+                ${urlSpots.map((s) => `<button type="button" class="filter-pill" data-quick-tour-url="${escapeHtml(sanitizeHttpUrl(s.sourceUrl))}">🔗 ${escapeHtml(s.title.slice(0, 26))}${s.title.length > 26 ? '…' : ''}</button>`).join('')}
+              </div>
+            </div>` : ''}
           <div>
-            <h2 style="margin:0;font-size:1.2rem">智慧產出出遊計畫</h2>
-            <p class="dest-tag" style="margin:2px 0 0">${scopeDest !== 'all' ? `已依「${escapeHtml(scopeDest)}」預設勾選 ${primarySpots.length} 個靈感，名稱與目的地已智慧帶出（均可修改）。` : '勾選想去靈感後，依地理位置自動分天並排好順路動線。'}</p>
+            <label class="field-label" for="import-tour-url">方式 A：貼上旅行社團體行程網址（自動抓取每日行程＋航班＋住宿）</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <input class="field-input" style="flex:1;min-width:220px" id="import-tour-url" type="url" placeholder="https://hillmont.tw/activities/camino2/" value="${escapeHtml(ti.url)}" />
+              <button type="button" class="btn-secondary" id="btn-fetch-tour-url" ${ti.loading ? 'disabled' : ''}>${ti.loading ? '抓取解析中…' : '🔍 自動抓取行程'}</button>
+            </div>
+            <p class="dest-tag" style="margin:4px 0 0">自動解析參考航班、多日合併天數（如第1~2天）、餐食與旅館；自動略過注意事項與取消條款。</p>
           </div>
-          ${activeTrip ? '<button class="btn-secondary" id="btn-cancel-wizard">返回行程</button>' : ''}
-        </div>
+          <div class="import-divider">或直接貼上行程文字（任何網站通用、免等更新後端）</div>
+          <div>
+            <label class="field-label" for="import-tour-text">方式 B：複製旅行社網頁的「參考航班＋每日行程」貼在這裡</label>
+            <textarea class="field-textarea" id="import-tour-text" rows="5" placeholder="從旅行社網頁全選複製（或複製『參考航班＋每日行程』）貼在這裡，即可一鍵解析出完整天數、景點、餐食、飯店與航班！">${escapeHtml(ti.rawText)}</textarea>
+            <div style="display:flex;justify-content:flex-end;margin-top:8px">
+              <button type="button" class="btn-secondary" id="btn-parse-tour-text">⚡ 解析文字行程</button>
+            </div>
+          </div>
+          ${statusBox}
+          ${parsed ? `
+            <div class="import-preview-card">
+              <div class="form-grid-2">
+                <div><label class="field-label" for="import-title">旅程名稱 *</label><input class="field-input" id="import-title" maxlength="100" value="${escapeHtml(parsed.title)}" /></div>
+                <div><label class="field-label" for="import-dest">目的地</label><input class="field-input" id="import-dest" maxlength="60" value="${escapeHtml(parsed.destination)}" /></div>
+                <div><label class="field-label" for="import-date">出發日期（選填）</label><input class="field-input" id="import-date" type="date" value="${escapeHtml(parsed.startDate || '')}" /></div>
+                <div style="display:flex;flex-direction:column;justify-content:flex-end">
+                  <div class="import-stats-row">
+                    <span class="meta-tag meta-tag-person">📅 共 ${parsed.summaryStats.daysCount} 天</span>
+                    <span class="meta-tag">📍 ${parsed.summaryStats.stopsCount} 個行程站點</span>
+                    <span class="meta-tag">✈️ ${parsed.summaryStats.flightsCount} 筆航班</span>
+                    <span class="meta-tag">🏨 ${parsed.summaryStats.hotelsCount} 間住宿</span>
+                  </div>
+                </div>
+              </div>
+              <div class="import-preview-list">
+                ${parsed.logistics.some((l) => l.kind === 'flight') ? `
+                  <div class="import-preview-day">
+                    <div class="import-preview-day-title">✈️ 已辨識參考航班（將自動填入「航班住宿」分頁）</div>
+                    <div class="import-preview-stops">${parsed.logistics.filter((l) => l.kind === 'flight').map((f) => escapeHtml(`${f.title} · ${f.dateTimeLabel}`)).join('<br />')}</div>
+                  </div>` : ''}
+                ${parsed.days.map((d) => `
+                  <div class="import-preview-day">
+                    <div class="import-preview-day-title">${escapeHtml(d.title || `Day ${d.dayNumber}`)}</div>
+                    <div class="import-preview-stops">${(d.stops || []).length ? d.stops.map((st) => escapeHtml(`${CATEGORY_META[st.category]?.emoji || '📍'} ${st.title}`)).join(' → ') : '（尚無站點）'}</div>
+                  </div>`).join('')}
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn-secondary" id="btn-clear-tour-import">清除重填</button>
+                <button type="button" class="btn-primary" id="btn-commit-tour-import">✨ 匯入並建立完整出遊計畫</button>
+              </div>
+            </div>` : ''}
+        </div>`
+      : `
         <form id="form-create-trip" class="form-stack">
           <div class="form-grid-2">
             <div><label class="field-label">旅程名稱 *</label><input class="field-input" id="trip-title" required maxlength="100" placeholder="例如：2027 家族京都慢活之旅" value="${escapeHtml(displayTitle)}" /></div>
@@ -834,7 +908,26 @@ function renderPlannerView() {
           <div style="display:flex;justify-content:flex-end">
             <button type="submit" class="btn-primary">✨ 一鍵智慧排程並建立</button>
           </div>
-        </form>
+        </form>`;
+
+    return `
+      <div class="card-panel">
+        <div class="section-bar">
+          <div>
+            <h2 style="margin:0;font-size:1.2rem">${isImportMode ? '匯入旅行社團體行程' : '智慧產出出遊計畫'}</h2>
+            <p class="dest-tag" style="margin:2px 0 0">${isImportMode
+              ? '貼上旅行社網址或複製行程文字，一鍵帶入完整天數、每日站點、餐食、住宿與參考航班。'
+              : scopeDest !== 'all'
+                ? `已依「${escapeHtml(scopeDest)}」預設勾選 ${primarySpots.length} 個靈感，名稱與目的地已智慧帶出（均可修改）。`
+                : '勾選想去靈感後，依地理位置自動分天並排好順路動線。'}</p>
+          </div>
+          ${activeTrip ? '<button class="btn-secondary" id="btn-cancel-wizard">返回行程</button>' : ''}
+        </div>
+        <div class="mode-tabs">
+          <button type="button" class="mode-tab ${!isImportMode ? 'active' : ''}" data-wizard-mode="spots">✨ 從靈感庫勾選排程</button>
+          <button type="button" class="mode-tab ${isImportMode ? 'active' : ''}" data-wizard-mode="import">📄 匯入旅行社團體行程</button>
+        </div>
+        ${wizardBody}
       </div>`;
   }
 
@@ -1143,7 +1236,10 @@ function renderPlannerView() {
         <div class="circle-strip">
           ${circleTrips.map((t) => `<button class="circle-chip ${t.id === activeTrip.id ? 'active' : ''}" data-select-trip="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button>`).join('')}
         </div>
-        <button class="btn-primary" id="btn-open-wizard">＋ 產出新計畫</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn-secondary" id="btn-open-import-wizard">📄 匯入團體行程</button>
+          <button class="btn-primary" id="btn-open-wizard">＋ 產出新計畫</button>
+        </div>
       </div>
 
       <div class="card-panel">
@@ -1835,11 +1931,184 @@ function bindEvents() {
     render();
   });
   document.getElementById('btn-open-wizard')?.addEventListener('click', () => {
-    openTripWizard(state.filterDest);
+    openTripWizard(state.filterDest, 'spots');
+  });
+  document.getElementById('btn-open-import-wizard')?.addEventListener('click', () => {
+    openTripWizard(state.filterDest, 'import');
   });
   document.getElementById('btn-cancel-wizard')?.addEventListener('click', () => {
     state.creatingTrip = false;
     render();
+  });
+
+  const syncTourImportFromDom = () => {
+    const urlEl = document.getElementById('import-tour-url');
+    if (urlEl) state.tourImport.url = urlEl.value;
+    const textEl = document.getElementById('import-tour-text');
+    if (textEl) state.tourImport.rawText = textEl.value;
+    if (state.tourImport.parsed?.ok) {
+      const titleEl = document.getElementById('import-title');
+      const destEl = document.getElementById('import-dest');
+      const dateEl = document.getElementById('import-date');
+      if (titleEl) state.tourImport.parsed.title = titleEl.value;
+      if (destEl) state.tourImport.parsed.destination = destEl.value;
+      if (dateEl) state.tourImport.parsed.startDate = dateEl.value;
+    }
+  };
+
+  const applyParsedTourResult = (parsed) => {
+    state.tourImport.parsed = parsed;
+    if (parsed.ok) {
+      const s = parsed.summaryStats;
+      state.tourImport.statusType = 'ok';
+      state.tourImport.status = `已成功解析：共 ${s.daysCount} 天、${s.stopsCount} 個站點、${s.flightsCount} 筆航班、${s.hotelsCount} 間住宿！請確認下方預覽後點「匯入並建立」。`;
+    } else {
+      state.tourImport.statusType = 'error';
+      state.tourImport.status = parsed.error || '未能解析出每日行程，請確認文字內容。';
+    }
+  };
+
+  const runFetchTourUrl = async () => {
+    syncTourImportFromDom();
+    const safeUrl = sanitizeHttpUrl(state.tourImport.url);
+    if (!safeUrl) {
+      state.tourImport.statusType = 'error';
+      state.tourImport.status = '請先貼上正確的旅行社網址（https://...）。';
+      render();
+      return;
+    }
+    state.tourImport.url = safeUrl;
+    if (state.cfg.mode !== 'cloud') {
+      state.tourImport.statusType = 'error';
+      state.tourImport.status = '自動抓取網址需先連線「Google 試算表雲端模式」；您現在可以直接複製旅行社網頁的行程文字貼在下方框中，免連線即可一鍵解析！';
+      render();
+      return;
+    }
+    state.tourImport.loading = true;
+    state.tourImport.statusType = 'info';
+    state.tourImport.status = '正在透過您的雲端試算表後端抓取並解析旅行社行程...';
+    render();
+    try {
+      const res = await callCloudApi(state.cfg, 'extractItinerary', { url: safeUrl });
+      state.tourImport.rawText = String(res.text || '');
+      const parsed = parseAgencyItineraryText(state.tourImport.rawText, {
+        fallbackTitle: res.title || '',
+        sourceUrl: res.finalUrl || safeUrl,
+      });
+      applyParsedTourResult(parsed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '抓取失敗。';
+      state.tourImport.statusType = 'error';
+      if (/不支援的操作指令|extractItinerary/i.test(msg)) {
+        state.tourImport.status = '您的 Apps Script 後端尚未更新至最新版（請複製最新版 backend/Code.gs ➔ 管理部署作業 ➔ 編輯 ➔ 新版本 ➔ 部署，約 30 秒，網址不變）。您也可以現在直接複製網頁行程文字貼在下方框中立即解析！';
+      } else {
+        state.tourImport.status = `${msg} 建議直接複製網頁的「參考航班＋每日行程」文字貼在下方框中立即解析。`;
+      }
+    } finally {
+      state.tourImport.loading = false;
+      render();
+    }
+  };
+
+  document.querySelectorAll('[data-wizard-mode]').forEach((el) => {
+    el.addEventListener('click', () => {
+      syncTripDraftFromDom();
+      syncTourImportFromDom();
+      state.tourImport.wizardMode = el.dataset.wizardMode === 'import' ? 'import' : 'spots';
+      render();
+    });
+  });
+  document.querySelectorAll('[data-quick-tour-url]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const pickedUrl = sanitizeHttpUrl(el.dataset.quickTourUrl || '');
+      if (!pickedUrl) return;
+      state.tourImport.url = pickedUrl;
+      if (state.cfg.mode === 'cloud') {
+        await runFetchTourUrl();
+      } else {
+        state.tourImport.statusType = 'info';
+        state.tourImport.status = '已帶入網址！本機模式無法直接跨網抓網頁，請複製該網頁文字貼到下方框中即可立即解析（或連線雲端試算表後端後一鍵自動抓取）。';
+        render();
+      }
+    });
+  });
+  document.getElementById('import-tour-url')?.addEventListener('input', (e) => {
+    state.tourImport.url = e.target.value;
+  });
+  document.getElementById('import-tour-text')?.addEventListener('input', (e) => {
+    state.tourImport.rawText = e.target.value;
+  });
+  document.getElementById('import-title')?.addEventListener('input', (e) => {
+    if (state.tourImport.parsed) state.tourImport.parsed.title = e.target.value;
+  });
+  document.getElementById('import-dest')?.addEventListener('input', (e) => {
+    if (state.tourImport.parsed) state.tourImport.parsed.destination = e.target.value;
+  });
+  document.getElementById('import-date')?.addEventListener('change', (e) => {
+    if (state.tourImport.parsed) state.tourImport.parsed.startDate = e.target.value;
+  });
+  document.getElementById('btn-fetch-tour-url')?.addEventListener('click', () => {
+    runFetchTourUrl();
+  });
+  document.getElementById('btn-parse-tour-text')?.addEventListener('click', () => {
+    syncTourImportFromDom();
+    const parsed = parseAgencyItineraryText(state.tourImport.rawText, {
+      sourceUrl: state.tourImport.url,
+    });
+    applyParsedTourResult(parsed);
+    render();
+  });
+  document.getElementById('btn-clear-tour-import')?.addEventListener('click', () => {
+    state.tourImport = {
+      ...state.tourImport,
+      url: '',
+      rawText: '',
+      loading: false,
+      status: '',
+      statusType: 'info',
+      parsed: null,
+    };
+    render();
+  });
+  document.getElementById('btn-commit-tour-import')?.addEventListener('click', async () => {
+    syncTourImportFromDom();
+    const parsed = state.tourImport.parsed;
+    if (!parsed || !parsed.ok) return;
+    const title = String(parsed.title || '').trim() || `${parsed.destination || '團體'} ${parsed.days.length}日行程`;
+    const destination = String(parsed.destination || '').trim() || '共同出遊';
+    const startDate = String(parsed.startDate || '').trim();
+    const newTrip = {
+      id: createLocalId('trp'),
+      circleId: state.activeCircleId,
+      title,
+      destination,
+      startDate,
+      daysCount: Math.max(1, Math.min(90, parsed.days.length)),
+      isPublicGuide: false,
+      includeCodesInGuide: false,
+      guideToken: '',
+      days: parsed.days,
+      checklist: [],
+      logistics: Array.isArray(parsed.logistics) ? parsed.logistics : [],
+      expenses: [],
+    };
+    try {
+      if (state.cfg.mode === 'cloud') {
+        const res = await callCloudApi(state.cfg, 'saveTrip', { trip: newTrip });
+        newTrip.id = res.id;
+      }
+      state.data.trips.push(newTrip);
+      persistLocal();
+      state.activeTripId = newTrip.id;
+      state.activeDayIdx = 0;
+      state.activeTripTab = 'itinerary';
+      state.creatingTrip = false;
+      state.tourImport.parsed = null;
+      state.tourImport.status = '';
+      showBanner('ok', `已匯入團體行程「${newTrip.title}」（共 ${newTrip.daysCount} 天，含 ${newTrip.logistics.length} 筆航班與住宿）！`);
+    } catch (err) {
+      showBanner('error', err.message);
+    }
   });
   document.querySelectorAll('[data-pick-spot]').forEach((el) => {
     el.addEventListener('change', () => {

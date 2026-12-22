@@ -150,6 +150,9 @@ function doPost(e) {
     if (action === 'unfurlUrl') {
       return jsonResponse(handleUnfurlUrl(payload.url, actor));
     }
+    if (action === 'extractItinerary') {
+      return jsonResponse(handleExtractItinerary(payload.url, actor));
+    }
 
     // 安全鎖 3：所有寫入操作一律加上 ScriptLock 避免親友同時操作互相覆蓋
     var lock = LockService.getScriptLock();
@@ -782,10 +785,10 @@ function handleSaveTrip(payload, actor) {
     ? t.rows.find(function (r) { return String(r.id) === existingId; })
     : null;
 
-  var safeDaysJson = JSON.stringify(Array.isArray(tr.days) ? tr.days : []).slice(0, 48000);
-  var safeChkJson = JSON.stringify(Array.isArray(tr.checklist) ? tr.checklist : []).slice(0, 48000);
-  var safeLogJson = JSON.stringify(Array.isArray(tr.logistics) ? tr.logistics : []).slice(0, 48000);
-  var safeExpJson = JSON.stringify(Array.isArray(tr.expenses) ? tr.expenses : []).slice(0, 48000);
+  var safeDaysJson = safeJsonForSheet(Array.isArray(tr.days) ? tr.days : [], 48000);
+  var safeChkJson = safeJsonForSheet(Array.isArray(tr.checklist) ? tr.checklist : [], 48000);
+  var safeLogJson = safeJsonForSheet(Array.isArray(tr.logistics) ? tr.logistics : [], 48000);
+  var safeExpJson = safeJsonForSheet(Array.isArray(tr.expenses) ? tr.expenses : [], 48000);
 
   if (existing) {
     existing.title = sanitizeCell(tr.title || existing.title, 100);
@@ -973,4 +976,174 @@ function extractMeta(html, key) {
 function extractTitle(html) {
   var m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   return m ? m[1].replace(/\s+/g, ' ').trim() : '';
+}
+
+function safeJsonForSheet(arr, maxLen) {
+  var limit = maxLen || 48000;
+  var source = Array.isArray(arr) ? arr : [];
+  var encoded = JSON.stringify(source);
+  if (encoded.length <= limit) return encoded;
+
+  // Progressively compact long stop notes/transportNotes without breaking valid JSON
+  var levels = [
+    { notesMax: 120, transportMax: 90 },
+    { notesMax: 40, transportMax: 60 },
+    { notesMax: 0, transportMax: 40 },
+  ];
+  for (var lv = 0; lv < levels.length; lv += 1) {
+    var cfg = levels[lv];
+    var compacted = source.map(function (item) {
+      if (!item || !Array.isArray(item.stops)) return item;
+      return {
+        dayNumber: item.dayNumber,
+        title: String(item.title || '').slice(0, 100),
+        stops: item.stops.map(function (st) {
+          var copy = {};
+          Object.keys(st || {}).forEach(function (k) {
+            copy[k] = st[k];
+          });
+          if (typeof copy.notes === 'string') {
+            copy.notes = cfg.notesMax > 0 ? copy.notes.slice(0, cfg.notesMax) : '';
+          }
+          if (typeof copy.transportNote === 'string') {
+            copy.transportNote = cfg.transportMax > 0 ? copy.transportNote.slice(0, cfg.transportMax) : '';
+          }
+          return copy;
+        }),
+      };
+    });
+    encoded = JSON.stringify(compacted);
+    if (encoded.length <= limit) return encoded;
+  }
+
+  // Final safety fallback: trim tail items so JSON always stays valid
+  var trimmed = source.slice();
+  while (trimmed.length > 0) {
+    trimmed.pop();
+    encoded = JSON.stringify(trimmed);
+    if (encoded.length <= limit) return encoded;
+  }
+  return '[]';
+}
+
+function extractCleanTextFromHtml(html) {
+  var raw = String(html || '');
+  if (!raw) return '';
+  var stripped = raw
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(script|style|noscript|svg|iframe|nav|footer)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|blockquote|dt|dd)>/gi, '\n')
+    .replace(/<\/(?:td|th)>/gi, '  ')
+    .replace(/<[^>]+>/g, '');
+
+  var named = {
+    nbsp: ' ',
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    ndash: '–',
+    mdash: '—',
+    hellip: '…',
+    rarr: '→',
+    larr: '←',
+  };
+
+  var decoded = stripped
+    .replace(/&([a-zA-Z]+);/g, function (full, name) {
+      var key = name.toLowerCase();
+      return Object.prototype.hasOwnProperty.call(named, key) ? named[key] : full;
+    })
+    .replace(/&#(\d+);/g, function (full, num) {
+      var code = Number(num);
+      return code >= 9 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, function (full, hex) {
+      var code = parseInt(hex, 16);
+      return code >= 9 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+    });
+
+  return decoded
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(function (line) {
+      return line.replace(/[ \t\u00A0]+/g, ' ').trim();
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * 安全鎖 4 延伸：旅行社團體行程純文字擷取器（逐跳驗證轉址、阻擋內部網段、回傳結構化純文字）
+ */
+function handleExtractItinerary(rawUrl) {
+  var safe = sanitizeHttpUrl(rawUrl);
+  if (!safe || isBlockedHostname(safe)) {
+    return { ok: false, error: '不支援的網址格式或內部網路位址。' };
+  }
+
+  var current = safe;
+  try {
+    var resp = null;
+    for (var hop = 0; hop <= 3; hop += 1) {
+      resp = UrlFetchApp.fetch(current, {
+        muteHttpExceptions: true,
+        followRedirects: false,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; TripCircleItineraryImporter/1.0)',
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+        },
+      });
+      var code = resp.getResponseCode();
+      if (code >= 300 && code < 400) {
+        var headers = resp.getAllHeaders();
+        var loc = headers.Location || headers.location || '';
+        if (!loc || hop === 3) break;
+        if (!/^https?:\/\//i.test(loc)) break;
+        if (!sanitizeHttpUrl(loc) || isBlockedHostname(loc)) break;
+        current = loc;
+        continue;
+      }
+      break;
+    }
+
+    var finalCode = resp ? resp.getResponseCode() : 0;
+    if (!resp || finalCode < 200 || finalCode >= 400) {
+      return {
+        ok: false,
+        error: '該網站目前回應 HTTP ' + finalCode + '，可能阻擋自動抓取，請改用下方「直接貼上行程文字」功能即可立即解析！',
+      };
+    }
+
+    var html = String(resp.getContentText() || '').slice(0, 450000);
+    var title = extractMeta(html, 'og:title') || extractTitle(html);
+    var fullText = extractCleanTextFromHtml(html);
+
+    var focusedText = fullText;
+    if (fullText.length > 40000) {
+      var markerMatch = fullText.match(/(?:參考航班|每日行程|行程說明|第\s*0?1\s*(?:[~～\-－]\s*\d+\s*)?天|Day\s*0?1\b)/i);
+      var idx = markerMatch && typeof markerMatch.index === 'number' ? markerMatch.index : -1;
+      if (idx > 3000) {
+        focusedText = fullText.slice(0, 1500) + '\n' + fullText.slice(Math.max(1500, idx - 1200), idx + 38000);
+      } else {
+        focusedText = fullText.slice(0, 40000);
+      }
+    }
+
+    return {
+      ok: true,
+      title: sanitizeCell(title, 150),
+      finalUrl: sanitizeHttpUrl(current),
+      text: focusedText,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      error: '該網站目前阻擋自動抓取，請改用下方「直接貼上行程文字」功能即可立即解析！',
+    };
+  }
 }

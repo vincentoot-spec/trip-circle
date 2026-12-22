@@ -34,6 +34,10 @@ import {
   detectDestination,
   extractUrlAndNote,
 } from '../src/smartClassifier.mjs';
+import {
+  cleanAgencyHtmlToText,
+  parseAgencyItineraryText,
+} from '../src/itineraryImporter.mjs';
 
 test('Formula injection defense neutralizes dangerous spreadsheet prefixes', () => {
   assert.equal(sanitizeSheetCell('=IMPORTXML("https://evil.example","//a")'), "'=IMPORTXML(\"https://evil.example\",\"//a\")");
@@ -421,4 +425,157 @@ test('buildSmartTripDraft infers destination, daysCount, and title from filtered
   assert.equal(mixedDraft.destination, '京都');
   assert.equal(mixedDraft.daysCount, 2);
   assert.equal(mixedDraft.title, '京都 2日出遊計畫');
+});
+
+test('parseAgencyItineraryText parses Hillmont Camino 15-day tour with flights, ranges, meals, hotels, and policy guards', () => {
+  const fixture = `
+【心靈之旅】西班牙聖雅各朝聖之路15天- 丘山行
+出發日期：2027/09/12(日)
+
+■ 參考航班
+第01 天：土耳其航空TK25 21:40(桃園)-05:05+1(伊斯坦堡) / TK1853 07:50+1(伊斯坦堡)-10:35+1(巴塞隆納)
+第04 天：伏林航空VY1685 13:00(巴塞隆納)-14:50(聖地牙哥) (團費包含此段)
+第14 天：西班牙航空IB0520 13:45(聖地牙哥)-15:00(馬德里) (團費包含此段)
+第14天：土耳其航空TK1860 18:20(馬德里)-23:35(伊斯坦堡) / TK24 01:50+1(伊斯坦堡) – 17:55+1(桃園)
+
+■ 每日行程
+第1~2天 台北– 巴塞隆納– 奎爾公園– 蒙賽拉特山(Montserrat)
+第2天抵達巴塞隆納機場後，專車前往奎爾公園與蒙賽拉特山朝聖。
+餐食：早餐/機上 午餐/當地午餐 晚餐/旅館晚餐 旅館：Hostal Abat Cisneros
+
+第3天 蒙賽拉特山– 巴塞隆納(聖家堂)
+參觀高第傑作聖家堂。
+餐食：早餐/旅館早餐 午餐/預作餐盒 晚餐/當地晚餐 旅館：Sercotel Hotel Rosellon
+
+第4天 巴塞隆納✈聖地牙哥– O'Cebreiro
+搭機飛往聖地牙哥並轉往朝聖起點。
+餐食：早餐/旅館早餐 午餐/自理 晚餐/當地晚餐 旅館：Hotel O Cebreiro
+
+第5天 聖雅各之路D1: O'Cebreiro – Triacastela (步程約21.2km)
+今日正式踏上聖雅各朝聖之路第一天。
+餐食：早餐/旅館早餐 午餐/沿途簡餐 晚餐/朝聖晚餐 旅館：Complexo Xacobeo
+
+第6天 聖雅各之路D2: Triacastela – Sarria (步程約18.3km)
+餐食：早餐/旅館早餐 午餐/沿途簡餐 晚餐/朝聖晚餐 旅館：Hotel Alfonso IX
+
+第7天 聖雅各之路D3: Sarria – Portomarin (步程約22.4km)
+餐食：早餐/旅館早餐 午餐/沿途簡餐 晚餐/朝聖晚餐 旅館：Hotel Ferramenteiro
+
+第8天 聖雅各之路D4: Portomarin – Palas de Rei (步程約25km)
+餐食：早餐/旅館早餐 午餐/沿途簡餐 晚餐/朝聖晚餐 旅館：Hotel Complejo La Cabana
+
+第9天 聖雅各之路D5: Palas de Rei – Arzua (步程約28.8km)
+餐食：早餐/旅館早餐 午餐/沿途簡餐 晚餐/朝聖晚餐 旅館：Hotel Suiza
+
+第10天 聖雅各之路D6: Arzua – O Pedrouzo (步程約19.1km)
+餐食：早餐/旅館早餐 午餐/沿途簡餐 晚餐/朝聖晚餐 旅館：Hotel O Pino
+
+第11天 聖雅各之路D7: O Pedrouzo – Santiago (步程約19.4km)
+抵達聖地牙哥大教堂領取朝聖證書。
+餐食：早餐/旅館早餐 午餐/自理 晚餐/慶功晚餐 旅館：Parador de Santiago
+
+第12天 聖地牙哥全日觀光
+餐食：早餐/旅館早餐 午餐/自理 晚餐/當地晚餐 旅館：Parador de Santiago
+
+第13天 聖地牙哥– 菲尼斯特雷(世界盡頭)– Muxia
+餐食：早餐/旅館早餐 午餐/海鮮餐 晚餐/當地晚餐 旅館：Hotel Bela Muxia
+
+第14~15天 Muxia – 聖地牙哥✈巴塞隆納/馬德里✈ 台北
+前往機場搭機經轉機返回台北溫暖的家。
+餐食：早餐/旅館早餐 午餐/自理 晚餐/機上 旅館：豪華客機
+
+注/意/事/項
+出發日前第31日~第40日以前取消扣活動費用10%。
+`;
+
+  const res = parseAgencyItineraryText(fixture, {
+    fallbackTitle: '【心靈之旅】西班牙聖雅各朝聖之路15天- 丘山行',
+    sourceUrl: 'https://hillmont.tw/activities/camino2/',
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.title, '【心靈之旅】西班牙聖雅各朝聖之路15天');
+  assert.equal(res.destination, '西班牙');
+  assert.equal(res.startDate, '2027-09-12');
+  assert.equal(res.daysCount, 15);
+  assert.equal(res.days.length, 15);
+  assert.deepEqual(res.days.map((d) => d.dayNumber), Array.from({ length: 15 }, (_, i) => i + 1));
+
+  // Verify flights separated into logistics instead of polluting days
+  const flights = res.logistics.filter((l) => l.kind === 'flight');
+  assert.equal(flights.length, 4);
+  assert.ok(flights.some((f) => f.title.includes('TK25')));
+  assert.ok(flights.some((f) => f.title.includes('VY1685')));
+  assert.ok(flights.some((f) => f.title.includes('IB0520')));
+  assert.ok(flights.some((f) => f.title.includes('TK1860')));
+
+  // Verify hotels aggregated cleanly and placeholder aircraft excluded
+  const hotels = res.logistics.filter((l) => l.kind === 'hotel');
+  assert.ok(hotels.some((h) => h.title === 'Hostal Abat Cisneros'));
+  assert.ok(hotels.some((h) => h.title === 'Sercotel Hotel Rosellon'));
+  assert.ok(hotels.some((h) => h.title === 'Parador de Santiago' && h.dateTimeLabel === 'Day 11–12 入住'));
+  assert.ok(!hotels.some((h) => /豪華客機|溫暖的家/.test(h.title)));
+
+  // Verify Day 2 stops & stay stop
+  const day2 = res.days[1];
+  assert.ok(day2.stops.some((s) => s.title.includes('奎爾公園')));
+  assert.ok(day2.stops.some((s) => s.title.includes('蒙賽拉特山')));
+  assert.equal(day2.stops[day2.stops.length - 1].category, 'stay');
+  assert.equal(day2.stops[day2.stops.length - 1].title, 'Hostal Abat Cisneros');
+
+  // Verify Day 5 preserves Camino endpoints and distance note
+  const day5 = res.days[4];
+  assert.ok(day5.stops.some((s) => s.title.includes("O'Cebreiro")));
+  assert.ok(day5.stops.some((s) => s.title.includes('Triacastela')));
+  assert.ok(day5.stops[0].transportNote.includes('21.2km'));
+
+  // Verify policy clauses did not pollute days and JSON fits comfortably in Google Sheet cell
+  assert.ok(!res.days.some((d) => d.dayNumber > 15));
+  assert.ok(JSON.stringify(res.days).length < 40000);
+});
+
+test('cleanAgencyHtmlToText and parseAgencyItineraryText handle generic Day 1 / Day 2 HTML agency pages', () => {
+  const html = `
+    <html>
+      <head><title>京都楓葉 5 日精選 - 雄獅旅遊</title><script>window.secret='ignore';</script></head>
+      <body>
+        <nav>首頁 國外旅遊 聯絡我們</nav>
+        <header><h1>京都楓葉 5 日精選</h1></header>
+        <section>
+          <p>出發日：2026年11月20日</p>
+          <div>Day 1：台北 ➔ 關西機場 ➔ 京都車站</div>
+          <div>餐食：早餐/敬請自理 午餐/機上 晚餐/拉麵小路</div>
+          <div>住宿：京都大倉飯店</div>
+          <div>Day 2：清水寺 ➔ 二年坂 ➔ 嵐山竹林</div>
+          <div>餐食：早餐/飯店內 午餐/湯豆腐 晚餐/會席料理</div>
+          <div>住宿：京都大倉飯店</div>
+        </section>
+        <footer>版權所有 © 2026</footer>
+      </body>
+    </html>
+  `;
+
+  const cleaned = cleanAgencyHtmlToText(html);
+  assert.ok(!cleaned.includes('window.secret'));
+  assert.ok(!cleaned.includes('首頁 國外旅遊'));
+  assert.ok(!cleaned.includes('版權所有'));
+  assert.ok(cleaned.includes('京都楓葉 5 日精選'));
+
+  const res = parseAgencyItineraryText(html, {
+    fallbackTitle: '京都楓葉 5 日精選 - 雄獅旅遊',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.title, '京都楓葉 5 日精選');
+  assert.equal(res.destination, '京都');
+  assert.equal(res.startDate, '2026-11-20');
+  assert.equal(res.daysCount, 2);
+  assert.ok(res.days[1].stops.some((s) => s.title === '清水寺'));
+  assert.ok(res.days[1].stops[0].transportNote.includes('湯豆腐'));
+  assert.ok(res.logistics.some((l) => l.kind === 'hotel' && l.title === '京都大倉飯店' && l.dateTimeLabel === 'Day 1–2 入住'));
+});
+
+test('parseAgencyItineraryText rejects text without recognizable day headers', () => {
+  const res = parseAgencyItineraryText('這只是一段普通旅遊介紹文字，沒有每日行程標題。');
+  assert.equal(res.ok, false);
+  assert.ok(res.error.includes('未偵測到每日行程'));
 });
