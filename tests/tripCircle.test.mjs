@@ -23,10 +23,15 @@ import {
 } from '../src/expenseSplitter.mjs';
 import {
   addDaysIso,
+  buildGeocodeQueries,
   buildTripIcs,
+  clearGeocodeCacheForTests,
   computeFallbackLegs,
   describeWmoWeatherCode,
+  findContextPlaceForStop,
   formatDurationMins,
+  geocodeStopByName,
+  isGeocodableStop,
 } from '../src/tripTools.mjs';
 import {
   autoClassifySpot,
@@ -579,4 +584,85 @@ test('parseAgencyItineraryText rejects text without recognizable day headers', (
   const res = parseAgencyItineraryText('這只是一段普通旅遊介紹文字，沒有每日行程標題。');
   assert.equal(res.ok, false);
   assert.ok(res.error.includes('未偵測到每日行程'));
+});
+
+test('isGeocodableStop skips abstract flight/return stops and allows real places', () => {
+  assert.equal(isGeocodableStop({ title: '台北 ✈ 巴塞隆納（搭機出發）' }), false);
+  assert.equal(isGeocodableStop({ title: '返抵台灣／平安回家' }), false);
+  assert.equal(isGeocodableStop({ title: '豪華客機' }), false);
+  assert.equal(isGeocodableStop({ title: '自由活動' }), false);
+  assert.equal(isGeocodableStop({ title: '奎爾公園' }), true);
+  assert.equal(isGeocodableStop({ title: "O'Cebreiro" }), true);
+  assert.equal(isGeocodableStop({ title: 'Hotel Suiza' }), true);
+});
+
+test('buildGeocodeQueries and findContextPlaceForStop build targeted multi-language queries', () => {
+  const montserrat = buildGeocodeQueries(
+    { title: '蒙賽拉特山(Montserrat)', destination: '西班牙', category: 'sight' },
+  );
+  assert.equal(montserrat.countryCode, 'es');
+  assert.equal(montserrat.queries[0], 'Montserrat Spain');
+
+  const sagrada = buildGeocodeQueries(
+    { title: '巴塞隆納(聖家堂)', destination: '西班牙', category: 'sight' },
+  );
+  assert.equal(sagrada.countryCode, 'es');
+  assert.equal(sagrada.queries[0], '聖家堂 巴塞隆納 西班牙');
+
+  const dayStops = [
+    { title: 'Palas de Rei', category: 'experience' },
+    { title: 'Arzua', category: 'experience' },
+    { title: 'Hotel Suiza（或同級）', category: 'stay' },
+  ];
+  const ctx = findContextPlaceForStop(dayStops, 2);
+  assert.equal(ctx, 'Arzua');
+  const hotel = buildGeocodeQueries(
+    { title: 'Hotel Suiza（或同級）', category: 'stay' },
+    { tripDestination: '西班牙', contextPlace: ctx },
+  );
+  assert.equal(hotel.countryCode, 'es');
+  assert.equal(hotel.queries[0], 'Hotel Suiza Arzua Spain');
+
+  const parador = buildGeocodeQueries(
+    { title: 'Parador de Santiago（或同級）', destination: '西班牙', category: 'stay' },
+  );
+  assert.ok(!parador.queries[0].includes('或同級'));
+
+  const daxi = buildGeocodeQueries(
+    { title: '大溪老街', destination: '桃園', category: 'sight' },
+  );
+  assert.equal(daxi.countryCode, 'tw');
+  assert.equal(daxi.queries[0], '大溪老街 桃園');
+});
+
+test('geocodeStopByName falls back across queries, passes countrycodes, and caches hits', async () => {
+  clearGeocodeCacheForTests();
+  const seenUrls = [];
+  const fakeFetch = async (url) => {
+    seenUrls.push(String(url));
+    if (seenUrls.length === 1) {
+      return { ok: true, json: async () => [] };
+    }
+    return {
+      ok: true,
+      json: async () => [
+        { name: 'Montserrat', display_name: 'Montserrat, Barcelona, Spain', lat: '41.5934', lon: '1.8376' },
+      ],
+    };
+  };
+
+  const stop = { title: '蒙賽拉特山(Montserrat)', destination: '西班牙', category: 'sight' };
+  const first = await geocodeStopByName(stop, { minDelayMs: 0, fetchImpl: fakeFetch });
+  assert.equal(first.ok, true);
+  assert.equal(first.lat, 41.5934);
+  assert.equal(first.lng, 1.8376);
+  assert.equal(seenUrls.length, 2);
+  assert.ok(seenUrls[0].includes('countrycodes=es'));
+  assert.equal(first.fromCache, false);
+
+  const second = await geocodeStopByName(stop, { minDelayMs: 0, fetchImpl: fakeFetch });
+  assert.equal(second.ok, true);
+  assert.equal(second.fromCache, true);
+  assert.equal(seenUrls.length, 2);
+  clearGeocodeCacheForTests();
 });

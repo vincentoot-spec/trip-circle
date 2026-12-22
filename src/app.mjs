@@ -2,14 +2,14 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222e';
+} from './securityUtils.mjs?v=20261222f';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261222e';
+} from './tripScheduler.mjs?v=20261222f';
 import {
   callCloudApi,
   createLocalId,
@@ -18,14 +18,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222e';
+} from './apiClient.mjs?v=20261222f';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222e';
+} from './extensions.mjs?v=20261222f';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -34,28 +34,33 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222e';
+} from './expenseSplitter.mjs?v=20261222f';
 import {
   addDaysIso,
+  buildGeocodeQueries,
   buildTripIcs,
   computeFallbackLegs,
   fetchDayWeather,
   fetchOsrmRoute,
+  findContextPlaceForStop,
   formatDurationMins,
+  geocodeStopByName,
   getCachedDayWeather,
   getCachedOsrmRoute,
   getDayColor,
-} from './tripTools.mjs?v=20261222e';
+  isGeocodableStop,
+  searchNominatimPlaces,
+} from './tripTools.mjs?v=20261222f';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261222e';
+} from './smartClassifier.mjs?v=20261222f';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261222e';
+} from './itineraryImporter.mjs?v=20261222f';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -105,6 +110,14 @@ const state = {
     status: '',
     statusType: 'info',
     parsed: null,
+  },
+  geoBatch: {
+    running: false,
+    tripId: '',
+    done: 0,
+    total: 0,
+    located: 0,
+    currentTitle: '',
   },
   placeResults: [],
   placeDraft: {
@@ -171,6 +184,8 @@ function getSuggestedMembers(activeTrip) {
 let leafletMap = null;
 let mapAsyncToken = 0;
 let weatherAsyncToken = 0;
+let geoRunToken = 0;
+const autoGeoAttempted = new Set();
 
 function parseHashRoute() {
   const hash = (window.location.hash || '').replace(/^#/, '');
@@ -585,6 +600,170 @@ function loadActiveDayWeather(trip, day, dayIdx) {
   });
 }
 
+function getStopAutoGeoKey(trip, stop) {
+  return `${trip?.id || ''}|${stop?.id || ''}|${stop?.title || ''}|${stop?.address || ''}`;
+}
+
+function maybeAutoGeocodeActiveDay(trip, day, dayIdx) {
+  if (state.geoBatch.running || !trip || !day || !Array.isArray(day.stops)) return;
+  const pending = [];
+  day.stops.forEach((st, origIdx) => {
+    if (!st || st.hasCoords || !isGeocodableStop(st)) return;
+    const key = getStopAutoGeoKey(trip, st);
+    if (autoGeoAttempted.has(key)) return;
+    pending.push({ st, origIdx, key });
+  });
+  if (pending.length === 0) return;
+
+  pending.forEach((p) => autoGeoAttempted.add(p.key));
+  const myToken = ++geoRunToken;
+
+  (async () => {
+    let locatedCount = 0;
+    for (let i = 0; i < pending.length; i += 1) {
+      if (myToken !== geoRunToken || state.geoBatch.running) return;
+      const { st, origIdx } = pending[i];
+      const summaryEl = document.getElementById('map-route-summary');
+      if (summaryEl) {
+        summaryEl.textContent = `📍 正在依名稱自動定位當日景點（${i + 1} / ${pending.length}）：${st.title}...`;
+      }
+      const res = await geocodeStopByName(st, {
+        tripDestination: trip.destination || '',
+        contextPlace: findContextPlaceForStop(day.stops, origIdx),
+      });
+      if (myToken !== geoRunToken || state.geoBatch.running) return;
+      if (res.ok) {
+        st.hasCoords = true;
+        st.lat = res.lat;
+        st.lng = res.lng;
+        if (!st.address) st.address = res.address;
+        locatedCount += 1;
+      }
+    }
+
+    if (locatedCount > 0) {
+      persistLocal();
+      if (state.cfg.mode === 'cloud') {
+        try {
+          await callCloudApi(state.cfg, 'saveTrip', { trip });
+        } catch {
+          // Keep locally resolved coordinates visible even if background cloud save fails
+        }
+      }
+      if (myToken !== geoRunToken || state.geoBatch.running) return;
+      const activeEl = document.activeElement;
+      const editingStopInput = Boolean(
+        activeEl
+        && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
+        && activeEl.closest?.('.stop-controls-row'),
+      );
+      if (editingStopInput) {
+        renderLeafletMap(trip, day);
+        loadActiveDayWeather(trip, day, dayIdx);
+      } else {
+        render();
+      }
+    } else if (myToken === geoRunToken && !state.geoBatch.running) {
+      renderLeafletMap(trip, day);
+    }
+  })();
+}
+
+async function runGeocodeTripBatch(trip) {
+  if (!trip || state.geoBatch.running) return;
+  const tasks = [];
+  (trip.days || []).forEach((d, dayIdx) => {
+    (d.stops || []).forEach((st, stopIdx) => {
+      if (st && !st.hasCoords && isGeocodableStop(st)) {
+        tasks.push({ d, dayIdx, st, stopIdx });
+      }
+    });
+  });
+  if (tasks.length === 0) {
+    showBanner('ok', '這趟行程的可定位景點都已經有座標了！');
+    return;
+  }
+
+  const myToken = ++geoRunToken;
+  state.geoBatch = {
+    running: true,
+    tripId: trip.id,
+    done: 0,
+    total: tasks.length,
+    located: 0,
+    currentTitle: tasks[0].st.title || '',
+  };
+  render();
+
+  let located = 0;
+  let done = 0;
+  let unsavedSinceLast = 0;
+
+  for (const task of tasks) {
+    if (myToken !== geoRunToken) break;
+    state.geoBatch.currentTitle = task.st.title || '';
+    const liveSpan = document.querySelector('.geo-batch-bar span');
+    if (liveSpan) {
+      liveSpan.textContent = `📍 正在依名稱定位（${done} / ${tasks.length}）：${task.st.title || ''}`;
+    }
+
+    autoGeoAttempted.add(getStopAutoGeoKey(trip, task.st));
+    const res = await geocodeStopByName(task.st, {
+      tripDestination: trip.destination || '',
+      contextPlace: findContextPlaceForStop(task.d.stops, task.stopIdx),
+    });
+    if (myToken !== geoRunToken) break;
+    done += 1;
+    state.geoBatch.done = done;
+    if (res.ok) {
+      task.st.hasCoords = true;
+      task.st.lat = res.lat;
+      task.st.lng = res.lng;
+      if (!task.st.address) task.st.address = res.address;
+      located += 1;
+      unsavedSinceLast += 1;
+      state.geoBatch.located = located;
+      if (unsavedSinceLast >= 5) {
+        persistLocal();
+        if (state.cfg.mode === 'cloud') {
+          try {
+            await callCloudApi(state.cfg, 'saveTrip', { trip });
+          } catch {
+            // Continue batch; final save will retry
+          }
+        }
+        unsavedSinceLast = 0;
+      }
+    }
+  }
+
+  const wasCancelled = myToken !== geoRunToken;
+  state.geoBatch = {
+    running: false,
+    tripId: '',
+    done: 0,
+    total: 0,
+    located: 0,
+    currentTitle: '',
+  };
+  try {
+    if (located > 0) {
+      await saveTripChanges(trip);
+    } else {
+      render();
+    }
+  } catch {
+    persistLocal();
+    render();
+  }
+  showBanner(
+    'ok',
+    wasCancelled
+      ? `已停止自動定位：目前成功定位 ${located} / ${done} 個景點。`
+      : `已完成全趟自動定位：成功定位 ${located} / ${done} 個景點！`,
+  );
+}
+
 function renderPublicGuideView() {
   if (state.guideLoading) {
     return `<div class="guide-shell"><p class="dest-tag">正在載入出遊手冊...</p></div>`;
@@ -936,6 +1115,19 @@ function renderPlannerView() {
 
   let tabBody = '';
   if (state.activeTripTab === 'itinerary') {
+    let unlocatedTripStops = 0;
+    days.forEach((d) => {
+      (d.stops || []).forEach((st) => {
+        if (st && !st.hasCoords && isGeocodableStop(st)) unlocatedTripStops += 1;
+      });
+    });
+    const isBatchHere = state.geoBatch.running && state.geoBatch.tripId === activeTrip.id;
+    const geoBatchHtml = isBatchHere
+      ? `<div class="geo-batch-bar"><span>📍 正在依名稱定位（${state.geoBatch.done} / ${state.geoBatch.total}）：${escapeHtml(state.geoBatch.currentTitle)}</span><button type="button" class="btn-secondary btn-sm" id="btn-stop-geo-batch">停止</button></div>`
+      : (unlocatedTripStops > 0
+          ? `<div class="geo-batch-bar"><span>尚有 ${unlocatedTripStops} 個景點未定位（開啟各天會自動定位當日）</span><button type="button" class="btn-secondary btn-sm" id="btn-geocode-trip">📍 一鍵定位全趟（${unlocatedTripStops}）</button></div>`
+          : '');
+
     tabBody = `
       <div class="planner-layout">
         <div>
@@ -963,9 +1155,11 @@ function renderPlannerView() {
                     </select>
                     <div class="stop-main">
                       <h4 class="stop-title">${escapeHtml(CATEGORY_META[st.category]?.emoji || '📍')} ${escapeHtml(st.title)} ${st.locked ? '<span class="meta-tag meta-tag-person" style="margin-left:4px">🔒 已鎖定</span>' : ''}</h4>
-                      ${(st.address || st.notes) ? `<p class="stop-address">${escapeHtml(st.address || st.notes)}</p>` : ''}
+                      ${st.hasCoords ? `<p class="stop-address">📍 ${escapeHtml(st.address || `${Number(st.lat).toFixed(4)}, ${Number(st.lng).toFixed(4)}`)}</p>` : (st.address ? `<p class="stop-address">${escapeHtml(st.address)}</p>` : '')}
+                      ${st.notes && st.notes !== st.address ? `<p class="stop-notes-inline">${escapeHtml(st.notes)}</p>` : ''}
                     </div>
                     <div style="display:flex;gap:2px">
+                      <button class="icon-btn ${st.hasCoords ? 'is-located' : ''}" title="${st.hasCoords ? '已定位（點此重新搜尋或調整座標）' : '依名稱定位或搜尋地點'}" data-locate-stop="${sIdx}">📍</button>
                       <button class="icon-btn ${st.locked ? 'is-locked' : ''}" title="${st.locked ? '已鎖定（點此解鎖）' : '鎖定位置（順路排序時不移動）'}" data-lock-stop="${sIdx}">${st.locked ? '🔒' : '🔓'}</button>
                       <button class="icon-btn" data-move-stop="${sIdx}:-1" ${sIdx === 0 ? 'disabled' : ''}>↑</button>
                       <button class="icon-btn" data-move-stop="${sIdx}:1" ${sIdx === day.stops.length - 1 ? 'disabled' : ''}>↓</button>
@@ -1000,6 +1194,7 @@ function renderPlannerView() {
                 <button type="button" class="filter-pill ${state.routeProfile === 'foot' ? 'active' : ''}" data-route-profile="foot">🚶 步行</button>
               </div>` : ''}
           </div>
+          ${geoBatchHtml}
           <div id="map-route-summary" class="route-summary-bar"></div>
           <div id="leaflet-map" class="leaflet-box"></div>
           ${state.mapScope === 'all' && days.length > 0 ? `
@@ -1574,6 +1769,50 @@ function renderModal() {
         </div>
       </div>`;
   }
+  if (state.modal.kind === 'locateStop') {
+    const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+    const day = trip?.days?.[state.modal.dayIdx];
+    const stop = day?.stops?.[state.modal.stopIdx];
+    if (!stop) return '';
+    const results = Array.isArray(state.modal.results) ? state.modal.results : [];
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="modal-head"><h2 class="modal-title">定位景點：${escapeHtml(stop.title)}</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          ${stop.hasCoords ? `
+            <div class="banner-ok" style="margin-bottom:12px">
+              <span>目前座標：${escapeHtml(stop.address || `${Number(stop.lat).toFixed(4)}, ${Number(stop.lng).toFixed(4)}`)}</span>
+              <button type="button" class="btn-secondary btn-sm" id="btn-locate-clear">清除座標</button>
+            </div>` : ''}
+          <form id="form-locate-stop-search" class="form-stack">
+            <div>
+              <label class="field-label" for="locate-stop-query">搜尋關鍵字（自動帶入最佳地名與國家）</label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <input class="field-input" style="flex:1;min-width:200px" id="locate-stop-query" value="${escapeHtml(state.modal.query || '')}" placeholder="輸入景點名稱或地址..." />
+                <button type="submit" class="btn-primary" ${state.modal.loading ? 'disabled' : ''}>${state.modal.loading ? '搜尋中…' : '🔍 搜尋地點'}</button>
+              </div>
+            </div>
+          </form>
+          ${state.modal.status ? `<p class="dest-tag" style="margin:8px 0 0">${escapeHtml(state.modal.status)}</p>` : ''}
+          ${results.length > 0 ? `
+            <ul class="place-results-list" style="margin-top:10px">
+              ${results.map((r, i) => `
+                <li><button type="button" class="place-result-btn" data-pick-stop-geo="${i}">
+                  <strong>${escapeHtml(r.name)}</strong>
+                  <div class="dest-tag">${escapeHtml(r.address)}</div>
+                </button></li>`).join('')}
+            </ul>` : ''}
+          <div class="import-divider" style="margin-top:14px">或直接貼 Google Maps 連結</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+            <input class="field-input" style="flex:1;min-width:200px" id="locate-stop-map-url" type="url" placeholder="https://www.google.com/maps/..." />
+            <button type="button" class="btn-secondary" id="btn-apply-stop-map-url">套用座標</button>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:14px">
+            <button type="button" class="btn-secondary" id="btn-cancel-modal">關閉</button>
+          </div>
+        </div>
+      </div>`;
+  }
   return '';
 }
 
@@ -1645,6 +1884,7 @@ function render() {
       setTimeout(() => {
         renderLeafletMap(trip, day);
         loadActiveDayWeather(trip, day, dayIdx);
+        maybeAutoGeocodeActiveDay(trip, day, dayIdx);
       }, 30);
     }
   }
@@ -2222,6 +2462,126 @@ function bindEvents() {
       day.stops = optimizeSingleDayRoute(day.stops);
       await saveTripChanges(activeTrip);
     });
+    document.getElementById('btn-geocode-trip')?.addEventListener('click', () => {
+      void runGeocodeTripBatch(activeTrip);
+    });
+    document.getElementById('btn-stop-geo-batch')?.addEventListener('click', () => {
+      geoRunToken += 1;
+    });
+
+    const runLocateModalSearch = async (queryText, countryCode = '') => {
+      if (!state.modal || state.modal.kind !== 'locateStop') return;
+      const q = String(queryText || '').trim();
+      if (!q) return;
+      state.modal.query = q;
+      state.modal.loading = true;
+      state.modal.status = '正在查詢 OpenStreetMap 地點...';
+      render();
+      try {
+        let hits = await searchNominatimPlaces(q, { countryCode, limit: 6 });
+        if (hits.length === 0 && countryCode) {
+          hits = await searchNominatimPlaces(q, { countryCode: '', limit: 6 });
+        }
+        if (!state.modal || state.modal.kind !== 'locateStop') return;
+        state.modal.results = hits;
+        state.modal.status = hits.length > 0
+          ? `找到 ${hits.length} 筆結果，點擊即可套用座標：`
+          : '找不到符合的地點，請嘗試改用英文名稱、簡短關鍵字，或直接貼 Google Maps 連結。';
+      } catch {
+        if (!state.modal || state.modal.kind !== 'locateStop') return;
+        state.modal.status = '暫時無法連線至免費地點搜尋服務，可改貼 Google Maps 連結套用座標。';
+      } finally {
+        if (state.modal && state.modal.kind === 'locateStop') {
+          state.modal.loading = false;
+          render();
+        }
+      }
+    };
+
+    document.querySelectorAll('[data-locate-stop]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const stopIdx = Number(el.dataset.locateStop);
+        const day = activeTrip.days[state.activeDayIdx];
+        const stop = day?.stops?.[stopIdx];
+        if (!stop) return;
+        const { queries, countryCode } = buildGeocodeQueries(stop, {
+          tripDestination: activeTrip.destination || '',
+          contextPlace: findContextPlaceForStop(day.stops, stopIdx),
+        });
+        const initialQuery = queries[0] || stop.title || '';
+        state.modal = {
+          kind: 'locateStop',
+          tripId: activeTrip.id,
+          dayIdx: state.activeDayIdx,
+          stopIdx,
+          query: initialQuery,
+          countryCode,
+          loading: false,
+          status: '',
+          results: [],
+        };
+        void runLocateModalSearch(initialQuery, countryCode);
+      });
+    });
+
+    if (state.modal?.kind === 'locateStop') {
+      document.getElementById('locate-stop-query')?.addEventListener('input', (e) => {
+        if (state.modal?.kind === 'locateStop') state.modal.query = e.target.value;
+      });
+      document.getElementById('form-locate-stop-search')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const q = document.getElementById('locate-stop-query')?.value || '';
+        void runLocateModalSearch(q, state.modal.countryCode || '');
+      });
+      document.querySelectorAll('[data-pick-stop-geo]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          const hit = state.modal.results?.[Number(el.dataset.pickStopGeo)];
+          const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+          const stop = trip?.days?.[state.modal.dayIdx]?.stops?.[state.modal.stopIdx];
+          if (!hit || !stop || !trip) return;
+          stop.hasCoords = true;
+          stop.lat = hit.lat;
+          stop.lng = hit.lng;
+          stop.address = hit.address;
+          state.modal = null;
+          await saveTripChanges(trip);
+          showBanner('ok', `已更新「${stop.title}」的定位座標！`);
+        });
+      });
+      document.getElementById('btn-apply-stop-map-url')?.addEventListener('click', async () => {
+        const rawUrl = document.getElementById('locate-stop-map-url')?.value.trim() || '';
+        const coords = extractCoordsFromMapUrl(rawUrl);
+        if (!coords) {
+          state.modal.status = '未能從網址解析出座標，請貼上包含 @緯度,經度 的 Google Maps 完整網址。';
+          render();
+          return;
+        }
+        const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+        const stop = trip?.days?.[state.modal.dayIdx]?.stops?.[state.modal.stopIdx];
+        if (!stop || !trip) return;
+        const rev = await reverseGeocodeDestination(coords.lat, coords.lng);
+        stop.hasCoords = true;
+        stop.lat = coords.lat;
+        stop.lng = coords.lng;
+        stop.address = rev?.address || `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
+        state.modal = null;
+        await saveTripChanges(trip);
+        showBanner('ok', `已套用「${stop.title}」的 Google Maps 座標！`);
+      });
+      document.getElementById('btn-locate-clear')?.addEventListener('click', async () => {
+        const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+        const stop = trip?.days?.[state.modal.dayIdx]?.stops?.[state.modal.stopIdx];
+        if (!stop || !trip) return;
+        stop.hasCoords = false;
+        stop.lat = 0;
+        stop.lng = 0;
+        stop.address = '';
+        autoGeoAttempted.add(getStopAutoGeoKey(trip, stop));
+        state.modal = null;
+        await saveTripChanges(trip);
+      });
+    }
+
     document.querySelectorAll('[data-lock-stop]').forEach((el) => {
       el.addEventListener('click', async () => {
         const stop = activeTrip.days[state.activeDayIdx]?.stops[Number(el.dataset.lockStop)];

@@ -316,3 +316,219 @@ export function buildTripIcs(trip) {
   lines.push('END:VCALENDAR');
   return `${lines.join('\r\n')}\r\n`;
 }
+
+const NON_GEOCODABLE_STOP_RE =
+  /^(?:Day\s*\d+|第\s*\d+\s*天)|搭機出發|返抵台灣|平安回家|集合出發|搭機前往|夜宿機上|豪華客機|溫暖的家|甜蜜的家|團體行程|自由活動|全日自由|機上休息|✈/i;
+
+const GENERIC_DEST_RE = /^(?:共同出遊|未分類|未分類地區|待分類地區|歐洲|亞洲|美洲|大洋洲|)$/;
+
+const DESTINATION_COUNTRY_HINTS = [
+  [/台灣|臺灣|taiwan|台北|臺北|新北|基隆|桃園|新竹|苗栗|台中|臺中|彰化|南投|雲林|嘉義|台南|臺南|高雄|屏東|宜蘭|花蓮|台東|臺東|澎湖|金門|馬祖/i, { countryCode: 'tw', countryEn: 'Taiwan' }],
+  [/日本|japan|東京|大阪|京都|北海道|沖繩|福岡|熊本|九州|名古屋|北陸高山|輕井澤|箱根|富士山|鎌倉|日光|日本東北|廣島|四國|神戶|奈良/i, { countryCode: 'jp', countryEn: 'Japan' }],
+  [/西班牙|spain|españa|巴塞隆納|馬德里|聖地牙哥|塞維亞|格拉納達|朝聖之路/i, { countryCode: 'es', countryEn: 'Spain' }],
+  [/韓國|korea|首爾|釜山|濟州島|濟州/i, { countryCode: 'kr', countryEn: 'South Korea' }],
+  [/法國|france|巴黎/i, { countryCode: 'fr', countryEn: 'France' }],
+  [/義大利|意大利|italy|羅馬|威尼斯|佛羅倫斯|米蘭/i, { countryCode: 'it', countryEn: 'Italy' }],
+  [/瑞士|switzerland|蘇黎世|琉森|少女峰|策馬特/i, { countryCode: 'ch', countryEn: 'Switzerland' }],
+  [/德國|germany|慕尼黑|柏林/i, { countryCode: 'de', countryEn: 'Germany' }],
+  [/英國|united kingdom|scotland|倫敦|愛丁堡/i, { countryCode: 'gb', countryEn: 'United Kingdom' }],
+  [/奧地利|austria|維也納|薩爾斯堡/i, { countryCode: 'at', countryEn: 'Austria' }],
+  [/捷克|czech|布拉格/i, { countryCode: 'cz', countryEn: 'Czechia' }],
+  [/荷蘭|netherlands|阿姆斯特丹/i, { countryCode: 'nl', countryEn: 'Netherlands' }],
+  [/比利時|belgium|布魯塞爾/i, { countryCode: 'be', countryEn: 'Belgium' }],
+  [/葡萄牙|portugal|里斯本|波多/i, { countryCode: 'pt', countryEn: 'Portugal' }],
+  [/希臘|greece|雅典|聖托里尼/i, { countryCode: 'gr', countryEn: 'Greece' }],
+  [/克羅埃西亞|croatia|杜布羅夫尼克/i, { countryCode: 'hr', countryEn: 'Croatia' }],
+  [/挪威|norway/i, { countryCode: 'no', countryEn: 'Norway' }],
+  [/瑞典|sweden/i, { countryCode: 'se', countryEn: 'Sweden' }],
+  [/芬蘭|finland|羅瓦涅米/i, { countryCode: 'fi', countryEn: 'Finland' }],
+  [/冰島|iceland|雷克雅維克/i, { countryCode: 'is', countryEn: 'Iceland' }],
+  [/土耳其|turkey|伊斯坦堡|卡帕多奇亞/i, { countryCode: 'tr', countryEn: 'Turkey' }],
+  [/泰國|thailand|曼谷|清邁|普吉島/i, { countryCode: 'th', countryEn: 'Thailand' }],
+  [/越南|vietnam|河內|胡志明|峴港|會安|富國島/i, { countryCode: 'vn', countryEn: 'Vietnam' }],
+  [/新加坡|singapore/i, { countryCode: 'sg', countryEn: 'Singapore' }],
+  [/香港|hong kong/i, { countryCode: 'hk', countryEn: 'Hong Kong' }],
+  [/澳門|macau|macao/i, { countryCode: 'mo', countryEn: 'Macau' }],
+  [/馬來西亞|malaysia|吉隆坡|檳城/i, { countryCode: 'my', countryEn: 'Malaysia' }],
+  [/印尼|indonesia|峇里島|bali/i, { countryCode: 'id', countryEn: 'Indonesia' }],
+  [/菲律賓|philippines|長灘島|宿霧/i, { countryCode: 'ph', countryEn: 'Philippines' }],
+  [/澳洲|australia|雪梨|墨爾本/i, { countryCode: 'au', countryEn: 'Australia' }],
+  [/紐西蘭|new zealand|奧克蘭|皇后鎮/i, { countryCode: 'nz', countryEn: 'New Zealand' }],
+  [/美國|usa|united states|紐約|洛杉磯|舊金山|西雅圖|拉斯維加斯|夏威夷|阿拉斯加/i, { countryCode: 'us', countryEn: 'United States' }],
+  [/加拿大|canada|溫哥華|多倫多|班夫/i, { countryCode: 'ca', countryEn: 'Canada' }],
+];
+
+function cleanPlaceLabel(rawTitle) {
+  return String(rawTitle || '')
+    .replace(/[（(]\s*或同級\s*[）)]/g, '')
+    .replace(/[（(][^）)]*(?:步程|車程|航程|約\s*\d|含早|含晚)[^）)]*[）)]/gi, '')
+    .replace(/^[\s:：、，,・•-]+|[\s:：、，,・•-]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isGeocodableStop(stop) {
+  const title = cleanPlaceLabel(stop?.title || '');
+  if (title.length < 2) return false;
+  if (NON_GEOCODABLE_STOP_RE.test(String(stop?.title || ''))) return false;
+  return true;
+}
+
+export function getCountryHintForDestination(destination) {
+  const d = String(destination || '').trim();
+  if (!d || GENERIC_DEST_RE.test(d)) {
+    return { countryCode: '', countryEn: '' };
+  }
+  for (const [re, hint] of DESTINATION_COUNTRY_HINTS) {
+    if (re.test(d)) return hint;
+  }
+  return { countryCode: '', countryEn: '' };
+}
+
+export function findContextPlaceForStop(stops, stopIndex) {
+  if (!Array.isArray(stops)) return '';
+  for (let i = Math.min(stopIndex - 1, stops.length - 1); i >= 0; i -= 1) {
+    const candidate = stops[i];
+    if (!candidate || candidate.category === 'stay' || !isGeocodableStop(candidate)) continue;
+    const stripped = cleanPlaceLabel(candidate.title)
+      .replace(/[（(][^）)]*[）)]/g, '')
+      .trim();
+    if (stripped.length >= 2) return stripped;
+  }
+  return '';
+}
+
+export function buildGeocodeQueries(stop, options = {}) {
+  const cleanTitle = cleanPlaceLabel(stop?.title || '');
+  const rawDest = String(stop?.destination || '').trim();
+  const tripDest = String(options.tripDestination || '').trim();
+  const dest = (!GENERIC_DEST_RE.test(rawDest) ? rawDest : (!GENERIC_DEST_RE.test(tripDest) ? tripDest : ''));
+  const countryInfo = getCountryHintForDestination(dest);
+  const contextPlace = cleanPlaceLabel(options.contextPlace || '');
+  const isLatinTitle = /[A-Za-z]{3,}/.test(cleanTitle) && !/[\u4e00-\u9fff]/.test(cleanTitle);
+
+  const candidates = [];
+  const add = (raw) => {
+    const q = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (q.length < 2) return;
+    if (!candidates.some((x) => x.toLowerCase() === q.toLowerCase())) {
+      candidates.push(q);
+    }
+  };
+
+  const addr = String(stop?.address || '').trim();
+  if (addr && !/豪華客機|溫暖的家|機上/.test(addr)) {
+    add(addr);
+  }
+
+  const parenMatch = cleanTitle.match(/^([^（(]+?)\s*[（(]\s*([^）)]+)\s*[）)]\s*$/);
+  const suffix = (isLatinTitle && countryInfo.countryEn) ? countryInfo.countryEn : dest;
+
+  if (parenMatch) {
+    const main = parenMatch[1].trim();
+    const paren = parenMatch[2].trim();
+    const parenIsLatin = /[A-Za-z]{3,}/.test(paren) && !/[\u4e00-\u9fff]/.test(paren);
+    if (parenIsLatin) {
+      add(countryInfo.countryEn ? `${paren} ${countryInfo.countryEn}` : (dest ? `${paren} ${dest}` : paren));
+      add(dest && !main.includes(dest) ? `${main} ${dest}` : main);
+    } else {
+      add(dest ? `${paren} ${main} ${dest}` : `${paren} ${main}`);
+      add(dest && !main.includes(dest) ? `${main} ${dest}` : main);
+    }
+  } else if (stop?.category === 'stay' && contextPlace) {
+    add([cleanTitle, contextPlace, suffix].filter(Boolean).join(' '));
+    add(suffix && !cleanTitle.toLowerCase().includes(suffix.toLowerCase()) ? `${cleanTitle} ${suffix}` : cleanTitle);
+    add(cleanTitle);
+  } else {
+    add(suffix && !cleanTitle.toLowerCase().includes(suffix.toLowerCase()) ? `${cleanTitle} ${suffix}` : cleanTitle);
+    if (suffix) add(cleanTitle);
+  }
+
+  return {
+    queries: candidates.slice(0, 3),
+    countryCode: countryInfo.countryCode,
+  };
+}
+
+export async function searchNominatimPlaces(query, { countryCode = '', limit = 5, fetchImpl = fetch } = {}) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const params = new URLSearchParams({
+    format: 'jsonv2',
+    'accept-language': 'zh-TW',
+    limit: String(limit),
+    q,
+  });
+  if (countryCode) params.set('countrycodes', countryCode);
+
+  const resp = await fetchImpl(`https://nominatim.openstreetmap.org/search?${params.toString()}`);
+  if (!resp || !resp.ok) {
+    throw new Error(`HTTP ${resp?.status || 0}`);
+  }
+  const list = await resp.json();
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((item) => ({
+      name: String(item?.name || item?.display_name || '').split(',')[0].slice(0, 120),
+      address: String(item?.display_name || '').slice(0, 200),
+      lat: Number(item?.lat),
+      lng: Number(item?.lon),
+    }))
+    .filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
+}
+
+const geocodeCache = new Map();
+let lastNominatimNetMs = 0;
+
+export function clearGeocodeCacheForTests() {
+  geocodeCache.clear();
+  lastNominatimNetMs = 0;
+}
+
+export async function geocodeStopByName(stop, options = {}) {
+  const {
+    tripDestination = '',
+    contextPlace = '',
+    force = false,
+    minDelayMs = 1050,
+    fetchImpl = fetch,
+  } = options;
+
+  if (!force && !isGeocodableStop(stop)) {
+    return { ok: false, skipped: true, lat: 0, lng: 0, address: '' };
+  }
+
+  const { queries, countryCode } = buildGeocodeQueries(stop, { tripDestination, contextPlace });
+  for (const q of queries) {
+    const cacheKey = `${countryCode}:${q.toLowerCase()}`;
+    if (geocodeCache.has(cacheKey)) {
+      const cached = geocodeCache.get(cacheKey);
+      if (cached) {
+        return { ok: true, ...cached, matchedQuery: q, fromCache: true };
+      }
+      continue;
+    }
+
+    if (minDelayMs > 0) {
+      const waitMs = minDelayMs - (Date.now() - lastNominatimNetMs);
+      if (waitMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+    }
+    lastNominatimNetMs = Date.now();
+
+    try {
+      const hits = await searchNominatimPlaces(q, { countryCode, limit: 3, fetchImpl });
+      if (hits.length > 0) {
+        const hit = { lat: hits[0].lat, lng: hits[0].lng, address: hits[0].address };
+        geocodeCache.set(cacheKey, hit);
+        return { ok: true, ...hit, matchedQuery: q, fromCache: false };
+      }
+      geocodeCache.set(cacheKey, null);
+    } catch {
+      // Transient network error: do not poison cache with null
+    }
+  }
+
+  return { ok: false, skipped: false, lat: 0, lng: 0, address: '' };
+}

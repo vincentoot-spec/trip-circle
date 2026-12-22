@@ -1427,6 +1427,34 @@ a:hover {
   line-height: 1.45;
 }
 
+/* Auto-geocoding indicators */
+.stop-notes-inline {
+  margin: 3px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-light);
+  overflow-wrap: anywhere;
+}
+
+.geo-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.icon-btn.is-located {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
 @media (min-width: 720px) {
   .quick-paste-form {
     flex-direction: row;
