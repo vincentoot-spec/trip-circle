@@ -1078,6 +1078,112 @@ a:hover {
   background: var(--bg-surface);
 }
 
+/* Batch 1B: Weather, OSRM legs, whole-trip map & printable PDF booklet */
+.weather-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.leg-connector {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 12px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.leg-connector:empty {
+  display: none;
+}
+
+.map-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 0.78rem;
+}
+
+.map-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.map-legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.route-summary-bar {
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  font-size: 0.82rem;
+  color: var(--text-main);
+}
+
+.route-summary-bar:empty {
+  display: none;
+}
+
+.print-only-sheet {
+  display: none;
+}
+
+.print-header {
+  border-bottom: 2px solid #0e5a5a;
+  padding-bottom: 10px;
+  margin-bottom: 16px;
+}
+
+.print-day-block {
+  margin-bottom: 18px;
+}
+
+.print-day-heading {
+  margin: 0 0 8px;
+  font-size: 1.15rem;
+  color: #0e5a5a;
+  page-break-after: avoid;
+  break-after: avoid;
+}
+
+.print-stop-card {
+  border: 1px solid #d4cab7;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
 @media (min-width: 720px) {
   .expense-summary-grid {
     grid-template-columns: repeat(2, 1fr);
@@ -1119,5 +1225,48 @@ a:hover {
   }
   .leaflet-box {
     height: 460px;
+  }
+}
+
+@media print {
+  html,
+  body {
+    background: #fff !important;
+    color: #111 !important;
+  }
+
+  .app-shell {
+    padding-bottom: 0 !important;
+  }
+
+  .main-content {
+    max-width: none !important;
+    padding: 0 !important;
+  }
+
+  .top-header,
+  .bottom-nav,
+  .status-strip,
+  .banner-alert,
+  .banner-ok,
+  .modal-backdrop,
+  .no-print,
+  .app-screen-only {
+    display: none !important;
+  }
+
+  .print-only-sheet {
+    display: block !important;
+    color: #111;
+    background: #fff;
+    padding: 0;
+  }
+
+  .print-stop-card,
+  .guide-stop-card {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    border: 1px solid #bbb !important;
+    box-shadow: none !important;
   }
 }

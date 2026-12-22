@@ -32,6 +32,17 @@ import {
   parseCustomShares,
   parseParticipantsList,
 } from './expenseSplitter.mjs';
+import {
+  addDaysIso,
+  buildTripIcs,
+  computeFallbackLegs,
+  fetchDayWeather,
+  fetchOsrmRoute,
+  formatDurationMins,
+  getCachedDayWeather,
+  getCachedOsrmRoute,
+  getDayColor,
+} from './tripTools.mjs';
 
 const state = {
   cfg: loadConfig(),
@@ -42,6 +53,8 @@ const state = {
   activeTripId: '',
   activeDayIdx: 0,
   activeTripTab: 'itinerary',
+  mapScope: 'day',
+  routeProfile: 'driving',
   filterCat: 'all',
   sortBy: 'votes',
   banner: null,
@@ -111,6 +124,8 @@ function getSuggestedMembers(activeTrip) {
 }
 
 let leafletMap = null;
+let mapAsyncToken = 0;
+let weatherAsyncToken = 0;
 
 function parseHashRoute() {
   const hash = (window.location.hash || '').replace(/^#/, '');
@@ -267,20 +282,109 @@ async function initRoute() {
   }
 }
 
-function renderLeafletMap(stops) {
+function applyRouteLegsToDom(routeResult) {
+  if (!routeResult) return;
+  const profileEmoji = routeResult.profile === 'foot' ? '🚶' : '🚗';
+  const summaryEl = document.getElementById('map-route-summary');
+  if (summaryEl) {
+    if (routeResult.totalKm > 0) {
+      const prefix = routeResult.source === 'osrm'
+        ? `${profileEmoji} ${routeResult.profile === 'foot' ? '步行真實道路' : '真實道路路線'}`
+        : `${profileEmoji} 直線估算（道路規劃暫不可用）`;
+      summaryEl.textContent = `${prefix}：總距離 ${routeResult.totalKm.toFixed(1)} km · ${formatDurationMins(routeResult.totalDurationSec)}`;
+    } else {
+      summaryEl.textContent = '';
+    }
+  }
+  document.querySelectorAll('[data-leg-slot]').forEach((el) => {
+    const idx = Number(el.dataset.legSlot);
+    const leg = routeResult.legsByStopIndex?.[idx];
+    if (!leg) {
+      el.textContent = '';
+      return;
+    }
+    const label = leg.straight ? `${profileEmoji} 直線約` : `${profileEmoji}`;
+    el.textContent = `↓ ${label} ${leg.km.toFixed(1)} km · ${formatDurationMins(leg.durationSec)}`;
+  });
+}
+
+function renderLeafletMap(trip, day) {
   const container = document.getElementById('leaflet-map');
   if (!container) return;
+  const token = ++mapAsyncToken;
   if (leafletMap) {
     leafletMap.remove();
     leafletMap = null;
   }
   const L = window.L;
+  const summaryEl = document.getElementById('map-route-summary');
   if (!L) {
     container.innerHTML = '<div style="padding:18px;font-size:0.86rem;color:#5c635f">地圖元件載入中，您仍可直接點擊上方「開啟 Google Maps 導航」。</div>';
     return;
   }
-  const geo = (stops || []).filter((s) => s.hasCoords && Number.isFinite(s.lat) && Number.isFinite(s.lng));
-  const defaultCenter = geo.length > 0 ? [geo[0].lat, geo[0].lng] : [25.033964, 121.564468];
+
+  if (state.mapScope === 'all') {
+    const days = Array.isArray(trip?.days) ? trip.days : [];
+    const allCoords = [];
+    let totalGeoStops = 0;
+    let firstCenter = [25.033964, 121.564468];
+    days.forEach((d) => {
+      (d.stops || []).forEach((s) => {
+        if (s.hasCoords && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng))) {
+          if (totalGeoStops === 0) firstCenter = [Number(s.lat), Number(s.lng)];
+          totalGeoStops += 1;
+        }
+      });
+    });
+
+    leafletMap = L.map(container).setView(firstCenter, totalGeoStops > 0 ? 12 : 8);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(leafletMap);
+
+    days.forEach((d, dayIdx) => {
+      const color = getDayColor(dayIdx);
+      const dayCoords = [];
+      const geoStops = (d.stops || []).filter(
+        (s) => s.hasCoords && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)),
+      );
+      geoStops.forEach((stop, idx) => {
+        const pt = [Number(stop.lat), Number(stop.lng)];
+        dayCoords.push(pt);
+        allCoords.push(pt);
+        const icon = L.divIcon({
+          className: '',
+          html: `<div class="map-pin-badge" style="background:${color};width:auto;min-width:28px;padding:0 6px;border-radius:999px">D${d.dayNumber}-${idx + 1}</div>`,
+          iconSize: [44, 28],
+          iconAnchor: [22, 14],
+        });
+        const safeTitle = escapeHtml(stop.title);
+        const safeAddr = escapeHtml(stop.address || '');
+        const nav = escapeHtml(buildNavUrl(stop));
+        L.marker(pt, { icon })
+          .addTo(leafletMap)
+          .bindPopup(`<strong>Day ${d.dayNumber}-${idx + 1}. ${safeTitle}</strong>${safeAddr ? `<br/><span>${safeAddr}</span>` : ''}<br/><a href="${nav}" target="_blank" rel="noopener noreferrer">開啟導航</a>`);
+      });
+      if (dayCoords.length >= 2) {
+        L.polyline(dayCoords, { color, weight: 4, opacity: 0.85 }).addTo(leafletMap);
+      }
+    });
+
+    if (allCoords.length >= 2) {
+      leafletMap.fitBounds(allCoords, { padding: [36, 36] });
+    }
+    if (summaryEl) {
+      summaryEl.textContent = totalGeoStops > 0
+        ? `🌈 全趟總覽：共 ${days.length} 天、${totalGeoStops} 個已定位景點`
+        : '尚無已定位景點，綁定座標後即可查看全趟多色路線總覽。';
+    }
+    return;
+  }
+
+  const stops = Array.isArray(day?.stops) ? day.stops : [];
+  const geo = stops.filter((s) => s.hasCoords && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)));
+  const defaultCenter = geo.length > 0 ? [Number(geo[0].lat), Number(geo[0].lng)] : [25.033964, 121.564468];
   leafletMap = L.map(container).setView(defaultCenter, geo.length > 0 ? 13 : 8);
 
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -288,11 +392,15 @@ function renderLeafletMap(stops) {
     attribution: '&copy; OpenStreetMap contributors',
   }).addTo(leafletMap);
 
-  if (geo.length === 0) return;
+  if (geo.length === 0) {
+    if (summaryEl) summaryEl.textContent = '當日尚無已定位景點。';
+    return;
+  }
 
   const coords = [];
   geo.forEach((stop, idx) => {
-    coords.push([stop.lat, stop.lng]);
+    const pt = [Number(stop.lat), Number(stop.lng)];
+    coords.push(pt);
     const icon = L.divIcon({
       className: '',
       html: `<div class="map-pin-badge">${idx + 1}</div>`,
@@ -302,15 +410,85 @@ function renderLeafletMap(stops) {
     const safeTitle = escapeHtml(stop.title);
     const safeAddr = escapeHtml(stop.address || '');
     const nav = escapeHtml(buildNavUrl(stop));
-    L.marker([stop.lat, stop.lng], { icon })
+    L.marker(pt, { icon })
       .addTo(leafletMap)
       .bindPopup(`<strong>${idx + 1}. ${safeTitle}</strong>${safeAddr ? `<br/><span>${safeAddr}</span>` : ''}<br/><a href="${nav}" target="_blank" rel="noopener noreferrer">開啟導航</a>`);
   });
 
-  if (coords.length >= 2) {
-    L.polyline(coords, { color: '#0E5A5A', weight: 4, opacity: 0.85, dashArray: '6, 6' }).addTo(leafletMap);
-    leafletMap.fitBounds(coords, { padding: [36, 36] });
+  if (coords.length < 2) {
+    if (summaryEl) summaryEl.textContent = '再新增至少 1 個有座標的景點即可自動繪製真實道路路線。';
+    return;
   }
+
+  const cached = getCachedOsrmRoute(stops, state.routeProfile);
+  if (cached && cached.source === 'osrm' && cached.latLngs?.length >= 2) {
+    const roadLine = L.polyline(cached.latLngs, { color: '#0E5A5A', weight: 5, opacity: 0.9 }).addTo(leafletMap);
+    leafletMap.fitBounds(roadLine.getBounds(), { padding: [36, 36] });
+    applyRouteLegsToDom(cached);
+    return;
+  }
+
+  const fallback = computeFallbackLegs(stops, state.routeProfile);
+  const dashedLine = L.polyline(coords, { color: '#0E5A5A', weight: 4, opacity: 0.72, dashArray: '6, 6' }).addTo(leafletMap);
+  leafletMap.fitBounds(coords, { padding: [36, 36] });
+  applyRouteLegsToDom(fallback);
+
+  fetchOsrmRoute(stops, state.routeProfile).then((res) => {
+    if (token !== mapAsyncToken || !leafletMap || !res) return;
+    if (res.source === 'osrm' && res.latLngs?.length >= 2) {
+      leafletMap.removeLayer(dashedLine);
+      const roadLine = L.polyline(res.latLngs, { color: '#0E5A5A', weight: 5, opacity: 0.9 }).addTo(leafletMap);
+      leafletMap.fitBounds(roadLine.getBounds(), { padding: [36, 36] });
+    }
+    applyRouteLegsToDom(res);
+  });
+}
+
+function renderWeatherHtml(dayDate, res) {
+  if (!res || res.status === 'error') {
+    return `<span class="dest-tag">${escapeHtml(dayDate)} · 暫無法取得天氣預報</span>`;
+  }
+  if (res.status === 'out_of_range') {
+    return `<span class="dest-tag">${escapeHtml(dayDate)} · 超出 16 天預報範圍（出發前兩週自動顯示）</span>`;
+  }
+  const f = res.forecast;
+  const rainPart = Number.isFinite(f.rainProb) ? ` · 💧 ${Math.round(f.rainProb)}%` : '';
+  return `<span class="weather-pill">${escapeHtml(dayDate)} · ${escapeHtml(f.emoji)} ${escapeHtml(f.label)} ${Math.round(f.tMin)}°～${Math.round(f.tMax)}°${rainPart}</span>`;
+}
+
+function loadActiveDayWeather(trip, day, dayIdx) {
+  const slot = document.getElementById('day-weather-slot');
+  if (!slot) return;
+  const token = ++weatherAsyncToken;
+  const dayDate = addDaysIso(trip?.startDate, dayIdx);
+  if (!dayDate) {
+    slot.innerHTML = '<span class="dest-tag">設定出發日期可顯示 16 天免費天氣預報</span>';
+    return;
+  }
+  let coord = (day?.stops || []).find((s) => s.hasCoords && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)));
+  if (!coord) {
+    for (const d of trip?.days || []) {
+      coord = (d.stops || []).find((s) => s.hasCoords && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)));
+      if (coord) break;
+    }
+  }
+  if (!coord) {
+    slot.innerHTML = `<span class="dest-tag">${escapeHtml(dayDate)} · 綁定景點座標後可自動顯示天氣預報</span>`;
+    return;
+  }
+
+  const cached = getCachedDayWeather(coord.lat, coord.lng, dayDate);
+  if (cached) {
+    slot.innerHTML = renderWeatherHtml(dayDate, cached);
+    return;
+  }
+
+  slot.innerHTML = `<span class="dest-tag">${escapeHtml(dayDate)} · 查詢免費天氣預報中...</span>`;
+  fetchDayWeather(coord.lat, coord.lng, dayDate).then((res) => {
+    if (token !== weatherAsyncToken) return;
+    const liveSlot = document.getElementById('day-weather-slot');
+    if (liveSlot) liveSlot.innerHTML = renderWeatherHtml(dayDate, res);
+  });
 }
 
 function renderPublicGuideView() {
@@ -349,7 +527,7 @@ function renderPublicGuideView() {
           <h3 class="guide-stop-title">${escapeHtml(s.title)}</h3>
           ${s.address ? `<p style="margin:0 0 6px;color:#5c635f">${escapeHtml(s.address)}</p>` : ''}
           ${(s.transportNote || s.notes) ? `<p style="margin:0">${escapeHtml(s.transportNote || s.notes)}</p>` : ''}
-          <a class="guide-nav-btn" href="${escapeHtml(buildNavUrl(s))}" target="_blank" rel="noopener noreferrer">開啟地圖導航</a>
+          <a class="guide-nav-btn no-print" href="${escapeHtml(buildNavUrl(s))}" target="_blank" rel="noopener noreferrer">開啟地圖導航</a>
         </article>
       `).join('')}
     </section>
@@ -361,10 +539,11 @@ function renderPublicGuideView() {
         <div style="font-size:0.86rem;opacity:0.9;margin-bottom:4px">旅伴圈 · 免登入手機出遊手冊</div>
         <h1 class="guide-title">${escapeHtml(g.title)}</h1>
         <p style="margin:0;opacity:0.95">${escapeHtml(g.destination)} · ${escapeHtml(String(g.daysCount))} 天行程${g.startDate ? ` · ${escapeHtml(g.startDate)} 出發` : ''}</p>
+        <button type="button" class="btn-secondary btn-sm no-print" id="btn-print-guide" style="margin-top:12px">🖨️ 列印／存成 PDF 手冊</button>
       </header>
       ${logisticsHtml}
       ${daysHtml}
-      <p style="text-align:center;margin-top:28px"><a href="#/" class="btn-secondary">開啟完整旅伴圈</a></p>
+      <p class="no-print" style="text-align:center;margin-top:28px"><a href="#/" class="btn-secondary">開啟完整旅伴圈</a></p>
     </main>`;
 }
 
@@ -519,8 +698,11 @@ function renderPlannerView() {
             ${days.map((d, i) => `<button class="day-tab ${i === state.activeDayIdx ? 'active' : ''}" data-day-tab="${i}">Day ${d.dayNumber}（${(d.stops || []).length}）</button>`).join('')}
           </div>
           ${day ? `
-            <div class="section-bar" style="margin-bottom:8px">
-              <h3 style="margin:0;font-size:1.02rem">${escapeHtml(day.title || `Day ${day.dayNumber}`)}</h3>
+            <div class="section-bar" style="margin-bottom:8px;align-items:flex-start">
+              <div>
+                <h3 style="margin:0;font-size:1.02rem">${escapeHtml(day.title || `Day ${day.dayNumber}`)}</h3>
+                <div id="day-weather-slot"></div>
+              </div>
               ${(day.stops || []).length >= 2 ? '<button class="btn-ghost btn-sm" id="btn-optimize-day">一鍵順路排序</button>' : ''}
             </div>
             <div class="timeline-list">
@@ -544,18 +726,35 @@ function renderPlannerView() {
                     <input class="field-input" style="flex:1;min-width:130px;padding:5px 9px;font-size:0.84rem" placeholder="交通或叮嚀備註..." data-stop-note="${sIdx}" value="${escapeHtml(st.transportNote || '')}" />
                     ${days.length > 1 ? `<select class="field-select" style="width:94px;padding:5px 8px;font-size:0.82rem" data-stop-day="${sIdx}">${days.map((d, dIdx) => `<option value="${dIdx}" ${dIdx === state.activeDayIdx ? 'selected' : ''}>D${d.dayNumber}</option>`).join('')}</select>` : ''}
                   </div>
-                </div>`).join('')}
+                </div>
+                ${sIdx < day.stops.length - 1 ? `<div class="leg-connector" data-leg-slot="${sIdx}"></div>` : ''}`).join('')}
             </div>` : ''}
         </div>
         <div class="card-panel">
-          <div class="section-bar" style="margin-bottom:8px">
+          <div class="map-toolbar">
             <div>
-              <h3 style="margin:0;font-size:1rem">Day ${day?.dayNumber || 1} 動線地圖</h3>
-              <p class="dest-tag" style="margin:2px 0 0">OpenStreetMap 免金鑰互動圖層</p>
+              <h3 style="margin:0;font-size:1rem">${state.mapScope === 'all' ? '全趟行程總覽地圖' : `Day ${day?.dayNumber || 1} 動線地圖`}</h3>
+              <p class="dest-tag" style="margin:2px 0 0">OpenStreetMap ＋ OSRM 免金鑰真實道路路線</p>
             </div>
             <a class="btn-ghost btn-sm" href="${escapeHtml(buildRouteNavUrl(day?.stops || []))}" target="_blank" rel="noopener noreferrer">Google Maps 導航</a>
           </div>
+          <div class="map-toolbar">
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="filter-pill ${state.mapScope === 'day' ? 'active' : ''}" data-map-scope="day">🗺️ 單日路線</button>
+              <button type="button" class="filter-pill ${state.mapScope === 'all' ? 'active' : ''}" data-map-scope="all">🌈 全趟總覽</button>
+            </div>
+            ${state.mapScope === 'day' ? `
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button type="button" class="filter-pill ${state.routeProfile === 'driving' ? 'active' : ''}" data-route-profile="driving">🚗 開車</button>
+                <button type="button" class="filter-pill ${state.routeProfile === 'foot' ? 'active' : ''}" data-route-profile="foot">🚶 步行</button>
+              </div>` : ''}
+          </div>
+          <div id="map-route-summary" class="route-summary-bar"></div>
           <div id="leaflet-map" class="leaflet-box"></div>
+          ${state.mapScope === 'all' && days.length > 0 ? `
+            <div class="map-legend">
+              ${days.map((d, dIdx) => `<span class="map-legend-item"><span class="map-legend-dot" style="background:${getDayColor(dIdx)}"></span>Day ${d.dayNumber}（${(d.stops || []).length}）</span>`).join('')}
+            </div>` : ''}
         </div>
       </div>`;
   } else if (state.activeTripTab === 'checklist') {
@@ -738,40 +937,98 @@ function renderPlannerView() {
     tabBody = `<div class="ext-slot-card"><span class="meta-tag meta-tag-person">預留擴充插槽 · 第二階段</span><h3 style="margin:8px 0 4px">${escapeHtml(ext?.label || '')}</h3><p class="dest-tag" style="margin:0">${escapeHtml(ext?.desc || '')}</p></div>`;
   }
 
+  const printExpSummary = calculateExpenseSummary(activeTrip.expenses || []);
+  const printLogistics = (activeTrip.logistics || []).length
+    ? `<section class="print-day-block">
+        <h2 class="print-day-heading">航班與住宿備忘</h2>
+        ${activeTrip.logistics.map((l) => `
+          <div class="print-stop-card">
+            <strong>${escapeHtml(LOGISTICS_KINDS[l.kind]?.emoji || '📌')} ${escapeHtml(l.title)}</strong>
+            ${l.dateTimeLabel ? `<div>${escapeHtml(l.dateTimeLabel)}</div>` : ''}
+            ${l.confirmationCode ? `<div>訂位代號：${escapeHtml(l.confirmationCode)}</div>` : ''}
+            ${l.address ? `<div>地址：${escapeHtml(l.address)}</div>` : ''}
+            ${l.notes ? `<div>備註：${escapeHtml(l.notes)}</div>` : ''}
+          </div>`).join('')}
+      </section>`
+    : '';
+  const printDays = days.map((d, dIdx) => {
+    const dayDate = addDaysIso(activeTrip.startDate, dIdx);
+    return `<section class="print-day-block">
+      <h2 class="print-day-heading">${escapeHtml(d.title || `Day ${d.dayNumber}`)}${dayDate ? `（${escapeHtml(dayDate)}）` : ''}</h2>
+      ${(d.stops || []).length === 0 ? '<p>當日尚無景點。</p>' : d.stops.map((st, sIdx) => `
+        <div class="print-stop-card">
+          <div><strong>${sIdx + 1}. ${escapeHtml(st.timeSlot || '')} · ${escapeHtml(CATEGORY_META[st.category]?.label || '景點')} — ${escapeHtml(st.title)}</strong>${st.locked ? ' [已鎖定]' : ''}</div>
+          ${st.address ? `<div>地址：${escapeHtml(st.address)}</div>` : ''}
+          ${st.transportNote ? `<div>交通／叮嚀：${escapeHtml(st.transportNote)}</div>` : ''}
+          ${st.notes ? `<div>備註：${escapeHtml(st.notes)}</div>` : ''}
+        </div>`).join('')}
+    </section>`;
+  }).join('');
+  const printChecklist = (activeTrip.checklist || []).length
+    ? `<section class="print-day-block">
+        <h2 class="print-day-heading">行前準備清單（${activeTrip.checklist.filter((c) => c.done).length} / ${activeTrip.checklist.length} 完成）</h2>
+        ${activeTrip.checklist.map((c) => `<div style="margin-bottom:4px">${c.done ? '☑' : '☐'} ${escapeHtml(c.title)}（${escapeHtml(c.assignee || '每人')}）</div>`).join('')}
+      </section>`
+    : '';
+  const printExpenses = (activeTrip.expenses || []).length
+    ? `<section class="print-day-block">
+        <h2 class="print-day-heading">分帳摘要（全團總計 NT$ ${printExpSummary.totalBase.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}）</h2>
+        ${printExpSummary.transfers.length === 0
+          ? '<p>帳務已打平，無須轉帳。</p>'
+          : printExpSummary.transfers.map((tr) => `<div>- ${escapeHtml(tr.from)} ➔ 轉給 ${escapeHtml(tr.to)}：NT$ ${tr.amount.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}</div>`).join('')}
+      </section>`
+    : '';
+
   return `
-    <div class="section-bar">
-      <div class="circle-strip">
-        ${circleTrips.map((t) => `<button class="circle-chip ${t.id === activeTrip.id ? 'active' : ''}" data-select-trip="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button>`).join('')}
+    <div class="app-screen-only">
+      <div class="section-bar no-print">
+        <div class="circle-strip">
+          ${circleTrips.map((t) => `<button class="circle-chip ${t.id === activeTrip.id ? 'active' : ''}" data-select-trip="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button>`).join('')}
+        </div>
+        <button class="btn-primary" id="btn-open-wizard">＋ 產出新計畫</button>
       </div>
-      <button class="btn-primary" id="btn-open-wizard">＋ 產出新計畫</button>
+
+      <div class="card-panel">
+        <div class="section-bar" style="margin-bottom:10px">
+          <div>
+            <h2 style="margin:0;font-size:1.22rem">${escapeHtml(activeTrip.title)}</h2>
+            <p class="dest-tag" style="margin:2px 0 0">${escapeHtml(activeTrip.destination)} · ${escapeHtml(String(activeTrip.daysCount))} 天${activeTrip.startDate ? ` · ${escapeHtml(activeTrip.startDate)} 出發` : ''}</p>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center" class="no-print">
+            <button type="button" class="btn-secondary btn-sm" id="btn-export-ics">📅 匯出 .ics</button>
+            <button type="button" class="btn-secondary btn-sm" id="btn-print-trip">🖨️ 列印／存 PDF</button>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.84rem;font-weight:600;cursor:pointer">
+              <input type="checkbox" id="toggle-guide" ${activeTrip.isPublicGuide ? 'checked' : ''} /> 公開唯讀手冊
+            </label>
+            ${activeTrip.isPublicGuide ? `
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.8rem;color:#5c635f;cursor:pointer">
+                <input type="checkbox" id="toggle-guide-codes" ${activeTrip.includeCodesInGuide ? 'checked' : ''} /> 含訂位代號
+              </label>
+              <button class="btn-ghost btn-sm" id="btn-copy-guide-link">複製手冊連結</button>
+            ` : ''}
+            <button class="btn-danger-ghost btn-sm" id="btn-del-trip">刪除</button>
+          </div>
+        </div>
+
+        <div class="ext-tabs no-print">
+          <button class="filter-pill ${state.activeTripTab === 'itinerary' ? 'active' : ''}" data-trip-tab="itinerary">🗓️ 每日行程</button>
+          ${TRIP_EXTENSIONS.map((e) => `<button class="filter-pill ${state.activeTripTab === e.id ? 'active' : ''}" data-trip-tab="${e.id}">${escapeHtml(e.label)}${e.status === 'coming_soon' ? ' (預留)' : ''}</button>`).join('')}
+        </div>
+        ${tabBody}
+      </div>
     </div>
 
-    <div class="card-panel">
-      <div class="section-bar" style="margin-bottom:10px">
-        <div>
-          <h2 style="margin:0;font-size:1.22rem">${escapeHtml(activeTrip.title)}</h2>
-          <p class="dest-tag" style="margin:2px 0 0">${escapeHtml(activeTrip.destination)} · ${escapeHtml(String(activeTrip.daysCount))} 天${activeTrip.startDate ? ` · ${escapeHtml(activeTrip.startDate)} 出發` : ''}</p>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-          <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.84rem;font-weight:600;cursor:pointer">
-            <input type="checkbox" id="toggle-guide" ${activeTrip.isPublicGuide ? 'checked' : ''} /> 公開唯讀手冊
-          </label>
-          ${activeTrip.isPublicGuide ? `
-            <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.8rem;color:#5c635f;cursor:pointer">
-              <input type="checkbox" id="toggle-guide-codes" ${activeTrip.includeCodesInGuide ? 'checked' : ''} /> 含訂位代號
-            </label>
-            <button class="btn-ghost btn-sm" id="btn-copy-guide-link">複製手冊連結</button>
-          ` : ''}
-          <button class="btn-danger-ghost btn-sm" id="btn-del-trip">刪除</button>
-        </div>
+    <section class="print-only-sheet">
+      <div class="print-header">
+        <div style="font-size:0.86rem;color:#0e5a5a;font-weight:700">旅伴圈 TripCircle · 出遊手冊</div>
+        <h1 style="margin:4px 0;font-size:1.6rem">${escapeHtml(activeTrip.title)}</h1>
+        <div>${escapeHtml(activeTrip.destination)} · ${escapeHtml(String(activeTrip.daysCount))} 天行程${activeTrip.startDate ? ` · ${escapeHtml(activeTrip.startDate)} 出發` : ''}</div>
       </div>
-
-      <div class="ext-tabs">
-        <button class="filter-pill ${state.activeTripTab === 'itinerary' ? 'active' : ''}" data-trip-tab="itinerary">🗓️ 每日行程</button>
-        ${TRIP_EXTENSIONS.map((e) => `<button class="filter-pill ${state.activeTripTab === e.id ? 'active' : ''}" data-trip-tab="${e.id}">${escapeHtml(e.label)}${e.status === 'coming_soon' ? ' (預留)' : ''}</button>`).join('')}
-      </div>
-      ${tabBody}
-    </div>`;
+      ${printLogistics}
+      ${printDays}
+      ${printChecklist}
+      ${printExpenses}
+    </section>`;
 }
 
 function renderModal() {
@@ -1072,6 +1329,7 @@ function render() {
 
   if (state.route.kind === 'guide') {
     root.innerHTML = renderPublicGuideView();
+    document.getElementById('btn-print-guide')?.addEventListener('click', () => window.print());
     return;
   }
 
@@ -1126,8 +1384,14 @@ function render() {
   bindEvents();
   if (state.view === 'trips' && state.activeTripTab === 'itinerary' && !state.creatingTrip) {
     const trip = state.data.trips.find((t) => t.id === state.activeTripId);
-    const day = trip?.days?.[Math.min(state.activeDayIdx, Math.max(0, (trip?.days?.length || 1) - 1))];
-    if (trip) setTimeout(() => renderLeafletMap(day?.stops || []), 30);
+    const dayIdx = Math.min(state.activeDayIdx, Math.max(0, (trip?.days?.length || 1) - 1));
+    const day = trip?.days?.[dayIdx];
+    if (trip) {
+      setTimeout(() => {
+        renderLeafletMap(trip, day);
+        loadActiveDayWeather(trip, day, dayIdx);
+      }, 30);
+    }
   }
 }
 
@@ -1390,6 +1654,34 @@ function bindEvents() {
 
   const activeTrip = state.data.trips.find((t) => t.id === state.activeTripId);
   if (activeTrip) {
+    document.querySelectorAll('[data-map-scope]').forEach((el) => {
+      el.addEventListener('click', () => {
+        state.mapScope = el.dataset.mapScope;
+        render();
+      });
+    });
+    document.querySelectorAll('[data-route-profile]').forEach((el) => {
+      el.addEventListener('click', () => {
+        state.routeProfile = el.dataset.routeProfile;
+        render();
+      });
+    });
+    document.getElementById('btn-export-ics')?.addEventListener('click', () => {
+      const ics = buildTripIcs(activeTrip);
+      const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${(activeTrip.title || 'trip').replace(/[\\/:*?"<>|]+/g, '_')}.ics`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showBanner('ok', '已匯出 .ics 行事曆檔，可直接匯入 Google／Apple 行事曆！');
+    });
+    document.getElementById('btn-print-trip')?.addEventListener('click', () => {
+      window.print();
+    });
     document.getElementById('btn-optimize-day')?.addEventListener('click', async () => {
       const day = activeTrip.days[state.activeDayIdx];
       if (!day) return;

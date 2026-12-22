@@ -18,6 +18,13 @@ import {
   buildExpensesCsv,
   calculateExpenseSummary,
 } from '../src/expenseSplitter.mjs';
+import {
+  addDaysIso,
+  buildTripIcs,
+  computeFallbackLegs,
+  describeWmoWeatherCode,
+  formatDurationMins,
+} from '../src/tripTools.mjs';
 
 test('Formula injection defense neutralizes dangerous spreadsheet prefixes', () => {
   assert.equal(sanitizeSheetCell('=IMPORTXML("https://evil.example","//a")'), "'=IMPORTXML(\"https://evil.example\",\"//a\")");
@@ -200,4 +207,66 @@ test('buildExpensesCsv prepends UTF-8 BOM and neutralizes spreadsheet formula in
   assert.ok(csv.includes("'@Alice"));
   assert.ok(csv.includes("'+malicious"));
   assert.ok(csv.includes('結清建議'));
+});
+
+test('addDaysIso rolls over months/years in UTC and describeWmoWeatherCode maps codes cleanly', () => {
+  assert.equal(addDaysIso('2026-12-30', 3), '2027-01-02');
+  assert.equal(addDaysIso('2028-02-28', 1), '2028-02-29');
+  assert.equal(addDaysIso('not-a-date', 2), '');
+  assert.deepEqual(describeWmoWeatherCode(0), { emoji: '☀️', label: '晴朗' });
+  assert.deepEqual(describeWmoWeatherCode(63), { emoji: '🌧️', label: '下雨' });
+  assert.deepEqual(describeWmoWeatherCode(95), { emoji: '⛈️', label: '雷雨' });
+});
+
+test('buildTripIcs emits RFC 5545 CRLF events with escaped fields, GEO, and proper duration math', () => {
+  const ics = buildTripIcs({
+    id: 'trp-demo',
+    title: '京都, 家族; 之旅',
+    startDate: '2026-12-31',
+    days: [
+      {
+        dayNumber: 1,
+        stops: [
+          {
+            title: '清水寺, 參拜; 行程',
+            timeSlot: '23:30',
+            durationMins: 90,
+            address: '京都市東山區',
+            transportNote: '搭公車\n早點出門',
+            hasCoords: true,
+            lat: 34.9949,
+            lng: 135.785,
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.ok(ics.includes('\r\n'), 'Expected CRLF line endings');
+  assert.ok(ics.startsWith('BEGIN:VCALENDAR\r\n'));
+  assert.ok(ics.endsWith('END:VCALENDAR\r\n'));
+  assert.ok(ics.includes('X-WR-CALNAME:京都\\, 家族\\; 之旅'));
+  assert.ok(ics.includes('SUMMARY:[Day 1] 清水寺\\, 參拜\\; 行程'));
+  assert.ok(ics.includes('DTSTART:20261231T233000'));
+  assert.ok(ics.includes('DTEND:20270101T010000'));
+  assert.ok(ics.includes('GEO:34.9949;135.785'));
+  assert.ok(ics.includes('搭公車\\n早點出門'));
+});
+
+test('computeFallbackLegs and formatDurationMins estimate multi-stop distances and durations accurately', () => {
+  const stops = [
+    { title: 'Start', hasCoords: true, lat: 0.0, lng: 0.0 },
+    { title: 'NoCoords', hasCoords: false, lat: 0, lng: 0 },
+    { title: 'End', hasCoords: true, lat: 0.0, lng: 0.1 },
+  ];
+  const driving = computeFallbackLegs(stops, 'driving');
+  const walking = computeFallbackLegs(stops, 'foot');
+
+  assert.equal(driving.source, 'straight');
+  assert.ok(driving.totalKm > 10 && driving.totalKm < 12, `Expected ~11.1 km, got ${driving.totalKm}`);
+  assert.ok(driving.legsByStopIndex[0] && driving.legsByStopIndex[0].straight === true);
+  assert.ok(walking.totalDurationSec > driving.totalDurationSec);
+  assert.equal(formatDurationMins(25 * 60), '約 25 分鐘');
+  assert.equal(formatDurationMins(120 * 60), '約 2 小時');
+  assert.equal(formatDurationMins(95 * 60), '約 1 小時 35 分');
 });
