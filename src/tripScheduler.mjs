@@ -308,3 +308,105 @@ export function generateSmartSchedule(spots, daysCount) {
     };
   });
 }
+
+export function moveStopToIndex(stops, fromIdx, toIdx) {
+  if (!Array.isArray(stops)) return [];
+  const next = [...stops];
+  if (next.length <= 1) return next;
+  const from = Math.trunc(Number(fromIdx));
+  const clampedTo = Math.max(0, Math.min(next.length - 1, Math.trunc(Number(toIdx))));
+  if (!Number.isFinite(from) || from < 0 || from >= next.length || from === clampedTo) {
+    return next;
+  }
+  const [item] = next.splice(from, 1);
+  next.splice(clampedTo, 0, item);
+  return next;
+}
+
+export function reconcileTripsWithSpots(trips, spots) {
+  const spotMap = new Map();
+  for (const s of Array.isArray(spots) ? spots : []) {
+    if (s && s.id) spotMap.set(s.id, s);
+  }
+  const changedTrips = [];
+  for (const trip of Array.isArray(trips) ? trips : []) {
+    let tripChanged = false;
+    for (const day of Array.isArray(trip?.days) ? trip.days : []) {
+      for (const stop of Array.isArray(day?.stops) ? day.stops : []) {
+        if (!stop || !stop.spotId) continue;
+        const src = spotMap.get(stop.spotId);
+        if (!src) continue;
+        const nextHasCoords = Boolean(
+          src.hasCoords && Number.isFinite(Number(src.lat)) && Number.isFinite(Number(src.lng)),
+        );
+        const nextLat = nextHasCoords ? Number(src.lat) : 0;
+        const nextLng = nextHasCoords ? Number(src.lng) : 0;
+        const nextAddress = src.address || '';
+        const nextTitle = src.title || stop.title || '未命名景點';
+        const nextCategory = src.category || stop.category || 'sight';
+        const nextDestination = src.destination || '';
+        const nextSourceUrl = src.sourceUrl || '';
+
+        if (
+          Boolean(stop.hasCoords) !== nextHasCoords ||
+          Number(stop.lat || 0) !== nextLat ||
+          Number(stop.lng || 0) !== nextLng ||
+          String(stop.address || '') !== nextAddress ||
+          String(stop.title || '') !== nextTitle ||
+          String(stop.category || 'sight') !== nextCategory ||
+          String(stop.destination || '') !== nextDestination ||
+          String(stop.sourceUrl || '') !== nextSourceUrl
+        ) {
+          stop.hasCoords = nextHasCoords;
+          stop.lat = nextLat;
+          stop.lng = nextLng;
+          stop.address = nextAddress;
+          stop.title = nextTitle;
+          stop.category = nextCategory;
+          stop.destination = nextDestination;
+          stop.sourceUrl = nextSourceUrl;
+          tripChanged = true;
+        }
+      }
+    }
+    if (tripChanged) {
+      changedTrips.push(trip);
+    }
+  }
+  return { changedTrips };
+}
+
+export function buildSmartTripDraft(selectedSpots, scopeDest = 'all', circleName = '') {
+  const list = Array.isArray(selectedSpots) ? selectedSpots : [];
+  let destination = '';
+  if (scopeDest && scopeDest !== 'all') {
+    destination = String(scopeDest).trim();
+  } else {
+    const counts = new Map();
+    for (const s of list) {
+      const d = String(s?.destination || '').trim();
+      if (!d || d === '待分類地區' || d === '未分類地區') continue;
+      counts.set(d, (counts.get(d) || 0) + 1);
+    }
+    let bestCount = 0;
+    for (const [d, c] of counts.entries()) {
+      if (c > bestCount) {
+        bestCount = c;
+        destination = d;
+      }
+    }
+  }
+
+  let daysCount = 3;
+  if (list.length > 0 && list.length <= 3) {
+    daysCount = 1;
+  } else if (list.length > 3) {
+    daysCount = Math.min(7, Math.ceil(list.length / 3));
+  }
+
+  const title = destination
+    ? `${destination} ${daysCount}日出遊計畫`
+    : `${String(circleName || '').trim() || '共同'}出遊計畫`;
+
+  return { title, destination, daysCount };
+}

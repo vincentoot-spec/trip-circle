@@ -1277,6 +1277,54 @@ a:hover {
   font-size: 1.12rem;
 }
 
+/* Fast stop reordering & region-scoped wizard */
+.drag-handle {
+  cursor: grab;
+  color: var(--text-light);
+  font-size: 1.05rem;
+  user-select: none;
+  padding: 2px 4px;
+  line-height: 1;
+  align-self: center;
+  flex-shrink: 0;
+}
+
+.drag-handle:active {
+  cursor: grabbing;
+}
+
+.stop-order-select {
+  appearance: auto;
+  min-width: 44px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1.5px solid var(--primary);
+  background: var(--primary);
+  color: #fff;
+  font-weight: 700;
+  font-size: 0.84rem;
+  text-align: center;
+  padding: 0 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.stop-row.is-dragging {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+.stop-row.drag-over {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(14, 90, 90, 0.22);
+}
+
+.other-spots-toggle {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-strong);
+}
+
 @media (min-width: 720px) {
   .quick-paste-form {
     flex-direction: row;

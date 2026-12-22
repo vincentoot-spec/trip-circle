@@ -2,11 +2,14 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222b';
+} from './securityUtils.mjs?v=20261222c';
 import {
+  buildSmartTripDraft,
   generateSmartSchedule,
+  moveStopToIndex,
   optimizeSingleDayRoute,
-} from './tripScheduler.mjs?v=20261222b';
+  reconcileTripsWithSpots,
+} from './tripScheduler.mjs?v=20261222c';
 import {
   callCloudApi,
   createLocalId,
@@ -15,14 +18,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222b';
+} from './apiClient.mjs?v=20261222c';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222b';
+} from './extensions.mjs?v=20261222c';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -31,7 +34,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222b';
+} from './expenseSplitter.mjs?v=20261222c';
 import {
   addDaysIso,
   buildTripIcs,
@@ -42,14 +45,14 @@ import {
   getCachedDayWeather,
   getCachedOsrmRoute,
   getDayColor,
-} from './tripTools.mjs?v=20261222b';
+} from './tripTools.mjs?v=20261222c';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261222b';
+} from './smartClassifier.mjs?v=20261222c';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -81,6 +84,16 @@ const state = {
   modal: null,
   selectedSpotIds: [],
   creatingTrip: false,
+  tripDraft: {
+    title: '',
+    destination: '',
+    startDate: '',
+    daysCount: 3,
+    scopeDest: 'all',
+    showOtherSpots: false,
+    titleTouched: false,
+    destTouched: false,
+  },
   placeResults: [],
   placeDraft: {
     title: '',
@@ -216,6 +229,45 @@ function buildRouteNavUrl(stops) {
   return `https://www.google.com/maps/dir/?${p.toString()}`;
 }
 
+async function syncReconciledTrips(changedTrips) {
+  if (!Array.isArray(changedTrips) || changedTrips.length === 0) return;
+  saveLocalData(state.data);
+  if (state.cfg.mode === 'cloud') {
+    for (const trip of changedTrips) {
+      try {
+        await callCloudApi(state.cfg, 'saveTrip', { trip });
+      } catch {
+        // Keep local reconciled coordinates visible even if background cloud save fails
+      }
+    }
+  }
+}
+
+function openTripWizard(scopeDest = 'all') {
+  const activeCircle = state.data.circles.find((c) => c.id === state.activeCircleId) || null;
+  const circleSpots = [...state.data.spots]
+    .filter((s) => s.circleId === state.activeCircleId)
+    .sort((a, b) => (b.voteCount || 0) - (a.voteCount || 0));
+  const primarySpots = scopeDest && scopeDest !== 'all'
+    ? circleSpots.filter((s) => (String(s.destination || '待分類地區').trim() || '待分類地區') === scopeDest)
+    : circleSpots.slice(0, 9);
+  state.selectedSpotIds = primarySpots.map((s) => s.id);
+  const smart = buildSmartTripDraft(primarySpots, scopeDest, activeCircle?.name || '');
+  state.tripDraft = {
+    title: smart.title,
+    destination: smart.destination,
+    startDate: '',
+    daysCount: smart.daysCount,
+    scopeDest: scopeDest || 'all',
+    showOtherSpots: false,
+    titleTouched: false,
+    destTouched: false,
+  };
+  state.view = 'trips';
+  state.creatingTrip = true;
+  render();
+}
+
 async function syncFromCloud() {
   if (state.cfg.mode !== 'cloud') return;
   try {
@@ -225,9 +277,13 @@ async function syncFromCloud() {
       if (res.actor?.name && !state.cfg.displayName) {
         state.cfg.displayName = res.actor.name;
       }
+      const { changedTrips } = reconcileTripsWithSpots(state.data.trips, state.data.spots);
       saveLocalData(state.data);
       ensureSelections();
       render();
+      if (changedTrips.length > 0) {
+        await syncReconciledTrips(changedTrips);
+      }
     }
   } catch (err) {
     showBanner('error', err instanceof Error ? err.message : '雲端同步失敗。');
@@ -295,6 +351,10 @@ async function initRoute() {
     return;
   }
 
+  const { changedTrips } = reconcileTripsWithSpots(state.data.trips, state.data.spots);
+  if (changedTrips.length > 0 && state.cfg.mode !== 'cloud') {
+    saveLocalData(state.data);
+  }
   ensureSelections();
   render();
   if (state.cfg.mode === 'cloud') {
@@ -614,7 +674,7 @@ function renderSpotsView() {
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn-secondary btn-sm" id="btn-edit-circle">✏️ 編輯圈子</button>
             <button class="btn-danger-ghost btn-sm" id="btn-del-circle">🗑 刪除圈子</button>
-            ${circleSpotsAll.length > 0 ? '<button class="btn-ghost btn-sm" id="btn-go-planner">✨ 排成出遊計畫</button>' : ''}
+            ${circleSpotsAll.length > 0 ? `<button class="btn-ghost btn-sm" id="btn-go-planner">${state.filterDest !== 'all' ? `✨ 將「${escapeHtml(state.filterDest)}」排成計畫` : '✨ 排成出遊計畫'}</button>` : ''}
           </div>
         </div>
       </div>
@@ -707,36 +767,69 @@ function renderPlannerView() {
   const activeTrip = circleTrips.find((t) => t.id === state.activeTripId) || null;
 
   if (state.creatingTrip || !activeTrip) {
+    const td = state.tripDraft;
+    const scopeDest = td.scopeDest || 'all';
+    const primarySpots = scopeDest !== 'all'
+      ? circleSpots.filter((s) => (String(s.destination || '待分類地區').trim() || '待分類地區') === scopeDest)
+      : circleSpots;
+    const primaryIds = new Set(primarySpots.map((s) => s.id));
+    const otherSpots = circleSpots.filter((s) => !primaryIds.has(s.id));
+    const otherDestPreview = [...new Set(otherSpots.map((s) => String(s.destination || '待分類地區').trim() || '待分類地區'))]
+      .slice(0, 3)
+      .join('、');
+
+    const fallbackSmart = (!td.title && !td.titleTouched) || (!td.destination && !td.destTouched)
+      ? buildSmartTripDraft(
+          circleSpots.filter((s) => state.selectedSpotIds.includes(s.id)),
+          scopeDest,
+          activeCircle?.name || '',
+        )
+      : null;
+    const displayTitle = td.title || (fallbackSmart?.title || '');
+    const displayDest = td.destination || (fallbackSmart?.destination || '');
+    const displayDays = td.daysCount || (fallbackSmart?.daysCount || 3);
+
+    const renderSpotRow = (s) => {
+      const checked = state.selectedSpotIds.includes(s.id);
+      const m = CATEGORY_META[s.category] || CATEGORY_META.sight;
+      return `<label class="select-spot-row ${checked ? 'selected' : ''}">
+        <input type="checkbox" data-pick-spot="${escapeHtml(s.id)}" ${checked ? 'checked' : ''} />
+        <div><strong>${m.emoji} ${escapeHtml(s.title)}</strong><div class="dest-tag">${escapeHtml(s.destination)} · ❤️ ${s.voteCount}${s.hasCoords ? ' · 已定位' : ''}</div></div>
+      </label>`;
+    };
+
     return `
       <div class="card-panel">
         <div class="section-bar">
           <div>
             <h2 style="margin:0;font-size:1.2rem">智慧產出出遊計畫</h2>
-            <p class="dest-tag" style="margin:2px 0 0">勾選想去靈感後，依地理位置自動分天並排好順路動線。</p>
+            <p class="dest-tag" style="margin:2px 0 0">${scopeDest !== 'all' ? `已依「${escapeHtml(scopeDest)}」預設勾選 ${primarySpots.length} 個靈感，名稱與目的地已智慧帶出（均可修改）。` : '勾選想去靈感後，依地理位置自動分天並排好順路動線。'}</p>
           </div>
           ${activeTrip ? '<button class="btn-secondary" id="btn-cancel-wizard">返回行程</button>' : ''}
         </div>
         <form id="form-create-trip" class="form-stack">
           <div class="form-grid-2">
-            <div><label class="field-label">旅程名稱 *</label><input class="field-input" id="trip-title" required maxlength="100" placeholder="例如：2027 家族京都慢活之旅" /></div>
-            <div><label class="field-label">目的地</label><input class="field-input" id="trip-dest" maxlength="60" placeholder="例如：京都" value="${escapeHtml(circleSpots[0]?.destination || '')}" /></div>
-            <div><label class="field-label">出發日期（選填）</label><input class="field-input" id="trip-date" type="date" /></div>
-            <div><label class="field-label">出遊天數（1～90 天）</label><input class="field-input" id="trip-days" type="number" min="1" max="90" value="3" /></div>
+            <div><label class="field-label">旅程名稱 *</label><input class="field-input" id="trip-title" required maxlength="100" placeholder="例如：2027 家族京都慢活之旅" value="${escapeHtml(displayTitle)}" /></div>
+            <div><label class="field-label">目的地</label><input class="field-input" id="trip-dest" maxlength="60" placeholder="例如：京都" value="${escapeHtml(displayDest)}" /></div>
+            <div><label class="field-label">出發日期（選填）</label><input class="field-input" id="trip-date" type="date" value="${escapeHtml(td.startDate || '')}" /></div>
+            <div><label class="field-label">出遊天數（1～90 天）</label><input class="field-input" id="trip-days" type="number" min="1" max="90" value="${escapeHtml(String(displayDays))}" /></div>
           </div>
           <div>
-            <span class="field-label">勾選要排入的靈感（已選 ${state.selectedSpotIds.length} 個）</span>
+            <span class="field-label">${scopeDest !== 'all' ? `「${escapeHtml(scopeDest)}」靈感（已選 ${state.selectedSpotIds.length} 個）` : `勾選要排入的靈感（已選 ${state.selectedSpotIds.length} 個）`}</span>
             <div class="form-grid-2">
-              ${circleSpots.length === 0
-                ? '<div class="empty-box">尚無靈感，可直接建立空白行程表。</div>'
-                : circleSpots.map((s) => {
-                    const checked = state.selectedSpotIds.includes(s.id);
-                    const m = CATEGORY_META[s.category] || CATEGORY_META.sight;
-                    return `<label class="select-spot-row ${checked ? 'selected' : ''}">
-                      <input type="checkbox" data-pick-spot="${escapeHtml(s.id)}" ${checked ? 'checked' : ''} />
-                      <div><strong>${m.emoji} ${escapeHtml(s.title)}</strong><div class="dest-tag">${escapeHtml(s.destination)} · ❤️ ${s.voteCount}${s.hasCoords ? ' · 已定位' : ''}</div></div>
-                    </label>`;
-                  }).join('')}
+              ${primarySpots.length === 0
+                ? '<div class="empty-box">此地區尚無靈感，可展開加選其他地區或直接建立空白行程表。</div>'
+                : primarySpots.map(renderSpotRow).join('')}
             </div>
+            ${otherSpots.length > 0 ? `
+              <div class="other-spots-toggle">
+                <button type="button" class="btn-secondary btn-sm" id="btn-toggle-other-spots">
+                  ${td.showOtherSpots
+                    ? '－ 收合其他地區靈感'
+                    : `＋ 加選其他地區靈感（還有 ${otherSpots.length} 個${otherDestPreview ? `：${escapeHtml(otherDestPreview)}` : ''}）`}
+                </button>
+                ${td.showOtherSpots ? `<div class="form-grid-2" style="margin-top:10px">${otherSpots.map(renderSpotRow).join('')}</div>` : ''}
+              </div>` : ''}
           </div>
           <div style="display:flex;justify-content:flex-end">
             <button type="submit" class="btn-primary">✨ 一鍵智慧排程並建立</button>
@@ -762,13 +855,19 @@ function renderPlannerView() {
                 <h3 style="margin:0;font-size:1.02rem">${escapeHtml(day.title || `Day ${day.dayNumber}`)}</h3>
                 <div id="day-weather-slot"></div>
               </div>
-              ${(day.stops || []).length >= 2 ? '<button class="btn-ghost btn-sm" id="btn-optimize-day">一鍵順路排序</button>' : ''}
+              <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
+                ${(day.stops || []).length >= 2 ? '<button class="btn-ghost btn-sm" id="btn-optimize-day">一鍵順路排序</button>' : ''}
+                ${(day.stops || []).length >= 2 ? '<span class="dest-tag" style="font-size:0.74rem">可拖曳 ⋮⋮ 或點編號直接跳位</span>' : ''}
+              </div>
             </div>
             <div class="timeline-list">
               ${(day.stops || []).length === 0 ? '<div class="empty-box">這天尚無景點。</div>' : day.stops.map((st, sIdx) => `
-                <div class="stop-row ${st.locked ? 'is-locked' : ''}">
+                <div class="stop-row ${st.locked ? 'is-locked' : ''}" draggable="true" data-drag-stop="${sIdx}">
                   <div class="stop-row-head">
-                    <span class="stop-index-badge">${sIdx + 1}</span>
+                    <span class="drag-handle" title="拖曳調整順序">⋮⋮</span>
+                    <select class="stop-order-select" data-jump-stop="${sIdx}" aria-label="快速調整順位">
+                      ${day.stops.map((_, optIdx) => `<option value="${optIdx}" ${optIdx === sIdx ? 'selected' : ''}>${optIdx + 1}</option>`).join('')}
+                    </select>
                     <div class="stop-main">
                       <h4 class="stop-title">${escapeHtml(CATEGORY_META[st.category]?.emoji || '📍')} ${escapeHtml(st.title)} ${st.locked ? '<span class="meta-tag meta-tag-person" style="margin-left:4px">🔒 已鎖定</span>' : ''}</h4>
                       ${(st.address || st.notes) ? `<p class="stop-address">${escapeHtml(st.address || st.notes)}</p>` : ''}
@@ -1546,10 +1645,7 @@ function bindEvents() {
     render();
   });
   document.getElementById('btn-go-planner')?.addEventListener('click', () => {
-    state.view = 'trips';
-    state.selectedSpotIds = state.data.spots.filter((s) => s.circleId === state.activeCircleId).slice(0, 9).map((s) => s.id);
-    state.creatingTrip = state.data.trips.filter((t) => t.circleId === state.activeCircleId).length === 0;
-    render();
+    openTripWizard(state.filterDest);
   });
   document.getElementById('btn-invite-share')?.addEventListener('click', async () => {
     const url = `${window.location.origin}${window.location.pathname}#connect=1&api=${encodeURIComponent(state.cfg.scriptUrl)}`;
@@ -1705,10 +1801,41 @@ function bindEvents() {
   });
 
   // Planner bindings
-  document.getElementById('btn-open-wizard')?.addEventListener('click', () => {
-    state.creatingTrip = true;
-    state.selectedSpotIds = state.data.spots.filter((s) => s.circleId === state.activeCircleId).slice(0, 9).map((s) => s.id);
+  const syncTripDraftFromDom = () => {
+    const titleEl = document.getElementById('trip-title');
+    if (!titleEl) return;
+    state.tripDraft.title = titleEl.value;
+    state.tripDraft.destination = document.getElementById('trip-dest')?.value || '';
+    state.tripDraft.startDate = document.getElementById('trip-date')?.value || '';
+    const rawDays = Number(document.getElementById('trip-days')?.value);
+    if (Number.isFinite(rawDays) && rawDays >= 1) {
+      state.tripDraft.daysCount = Math.min(90, Math.floor(rawDays));
+    }
+  };
+  document.getElementById('trip-title')?.addEventListener('input', (e) => {
+    state.tripDraft.title = e.target.value;
+    state.tripDraft.titleTouched = true;
+  });
+  document.getElementById('trip-dest')?.addEventListener('input', (e) => {
+    state.tripDraft.destination = e.target.value;
+    state.tripDraft.destTouched = true;
+  });
+  document.getElementById('trip-date')?.addEventListener('change', (e) => {
+    state.tripDraft.startDate = e.target.value;
+  });
+  document.getElementById('trip-days')?.addEventListener('input', (e) => {
+    const rawDays = Number(e.target.value);
+    if (Number.isFinite(rawDays) && rawDays >= 1) {
+      state.tripDraft.daysCount = Math.min(90, Math.floor(rawDays));
+    }
+  });
+  document.getElementById('btn-toggle-other-spots')?.addEventListener('click', () => {
+    syncTripDraftFromDom();
+    state.tripDraft.showOtherSpots = !state.tripDraft.showOtherSpots;
     render();
+  });
+  document.getElementById('btn-open-wizard')?.addEventListener('click', () => {
+    openTripWizard(state.filterDest);
   });
   document.getElementById('btn-cancel-wizard')?.addEventListener('click', () => {
     state.creatingTrip = false;
@@ -1716,10 +1843,17 @@ function bindEvents() {
   });
   document.querySelectorAll('[data-pick-spot]').forEach((el) => {
     el.addEventListener('change', () => {
+      syncTripDraftFromDom();
       const id = el.dataset.pickSpot;
       state.selectedSpotIds = el.checked
         ? [...new Set([...state.selectedSpotIds, id])]
         : state.selectedSpotIds.filter((x) => x !== id);
+      const activeCircle = state.data.circles.find((c) => c.id === state.activeCircleId) || null;
+      const chosenNow = state.data.spots.filter((s) => state.selectedSpotIds.includes(s.id));
+      const smart = buildSmartTripDraft(chosenNow, state.tripDraft.scopeDest || 'all', activeCircle?.name || '');
+      if (!state.tripDraft.destTouched) state.tripDraft.destination = smart.destination;
+      if (!state.tripDraft.titleTouched) state.tripDraft.title = smart.title;
+      state.tripDraft.daysCount = smart.daysCount;
       render();
     });
   });
@@ -1827,15 +1961,62 @@ function bindEvents() {
         await saveTripChanges(activeTrip);
       });
     });
+    document.querySelectorAll('[data-jump-stop]').forEach((el) => {
+      el.addEventListener('change', async () => {
+        const fromIdx = Number(el.dataset.jumpStop);
+        const toIdx = Number(el.value);
+        const day = activeTrip.days[state.activeDayIdx];
+        if (!day || fromIdx === toIdx) return;
+        day.stops = moveStopToIndex(day.stops, fromIdx, toIdx);
+        await saveTripChanges(activeTrip);
+      });
+    });
     document.querySelectorAll('[data-move-stop]').forEach((el) => {
       el.addEventListener('click', async () => {
         const [idx, dir] = el.dataset.moveStop.split(':').map(Number);
         const day = activeTrip.days[state.activeDayIdx];
-        const target = idx + dir;
-        if (!day || target < 0 || target >= day.stops.length) return;
-        const [item] = day.stops.splice(idx, 1);
-        day.stops.splice(target, 0, item);
+        if (!day) return;
+        day.stops = moveStopToIndex(day.stops, idx, idx + dir);
         await saveTripChanges(activeTrip);
+      });
+    });
+    let dragFromIdx = null;
+    document.querySelectorAll('[data-drag-stop]').forEach((row) => {
+      row.addEventListener('dragstart', (e) => {
+        dragFromIdx = Number(row.dataset.dragStop);
+        row.classList.add('is-dragging');
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', String(dragFromIdx));
+        }
+      });
+      row.addEventListener('dragover', (e) => {
+        if (dragFromIdx === null || Number(row.dataset.dragStop) === dragFromIdx) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        row.classList.add('drag-over');
+      });
+      row.addEventListener('dragleave', () => {
+        row.classList.remove('drag-over');
+      });
+      row.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        row.classList.remove('drag-over');
+        const targetIdx = Number(row.dataset.dragStop);
+        const fromIdx = dragFromIdx !== null
+          ? dragFromIdx
+          : Number(e.dataTransfer?.getData('text/plain'));
+        dragFromIdx = null;
+        const day = activeTrip.days[state.activeDayIdx];
+        if (!day || !Number.isFinite(fromIdx) || fromIdx === targetIdx) return;
+        day.stops = moveStopToIndex(day.stops, fromIdx, targetIdx);
+        await saveTripChanges(activeTrip);
+      });
+      row.addEventListener('dragend', () => {
+        dragFromIdx = null;
+        document.querySelectorAll('[data-drag-stop]').forEach((r) => {
+          r.classList.remove('is-dragging', 'drag-over');
+        });
       });
     });
     document.querySelectorAll('[data-rm-stop]').forEach((el) => {
@@ -2328,9 +2509,14 @@ function bindEvents() {
           await callCloudApi(state.cfg, 'updateSpot', { spotId: editingId, spot: updated });
         }
         Object.assign(target, updated);
+        const { changedTrips } = reconcileTripsWithSpots(state.data.trips, state.data.spots);
+        await syncReconciledTrips(changedTrips);
         persistLocal();
         state.modal = null;
-        showBanner('ok', `已更新靈感「${title}」。`);
+        const syncNote = changedTrips.length > 0
+          ? `（已同步更新 ${changedTrips.length} 趟出遊計畫中的座標與地點資訊）`
+          : '';
+        showBanner('ok', `已更新靈感「${title}」${syncNote}。`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : '更新靈感失敗。';
         state.modal = null;

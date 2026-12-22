@@ -10,8 +10,11 @@ import {
   unsanitizeSheetCell,
 } from '../src/securityUtils.mjs';
 import {
+  buildSmartTripDraft,
   generateSmartSchedule,
+  moveStopToIndex,
   optimizeSingleDayRoute,
+  reconcileTripsWithSpots,
   totalRouteDistanceKm,
 } from '../src/tripScheduler.mjs';
 import {
@@ -327,4 +330,95 @@ test('autoClassifySpot prioritizes reverse geocode and falls back to LINE text w
   assert.equal(fromLine.category, 'experience');
   assert.ok(fromLine.notes.includes('適合帶爸媽慢慢走'));
   assert.equal(fromLine.hasCoords, false);
+});
+
+test('moveStopToIndex reorders stops across arbitrary positions without mutating input', () => {
+  const original = ['A', 'B', 'C', 'D'];
+  assert.deepEqual(moveStopToIndex(original, 3, 0), ['D', 'A', 'B', 'C']);
+  assert.deepEqual(moveStopToIndex(original, 0, 2), ['B', 'C', 'A', 'D']);
+  assert.deepEqual(moveStopToIndex(original, 1, 99), ['A', 'C', 'D', 'B']);
+  assert.deepEqual(original, ['A', 'B', 'C', 'D']);
+});
+
+test('reconcileTripsWithSpots syncs updated coords and metadata while preserving trip-only fields', () => {
+  const spots = [
+    {
+      id: 'spt-1',
+      title: '大溪和平老街（新）',
+      category: 'sight',
+      destination: '桃園',
+      sourceUrl: 'https://example.com/daxi',
+      hasCoords: true,
+      lat: 24.8832,
+      lng: 121.2877,
+      address: '桃園市大溪區和平路',
+    },
+  ];
+  const trips = [
+    {
+      id: 'trp-1',
+      days: [
+        {
+          dayNumber: 1,
+          stops: [
+            {
+              id: 'stop-1',
+              spotId: 'spt-1',
+              title: '大溪老街',
+              category: 'experience',
+              destination: '桃園',
+              sourceUrl: '',
+              hasCoords: false,
+              lat: 0,
+              lng: 0,
+              address: '',
+              timeSlot: '10:00',
+              transportNote: '停河濱停車場',
+              locked: true,
+            },
+          ],
+        },
+      ],
+    },
+  ];
+
+  const { changedTrips } = reconcileTripsWithSpots(trips, spots);
+  assert.equal(changedTrips.length, 1);
+  const stop = trips[0].days[0].stops[0];
+  assert.equal(stop.hasCoords, true);
+  assert.equal(stop.lat, 24.8832);
+  assert.equal(stop.lng, 121.2877);
+  assert.equal(stop.address, '桃園市大溪區和平路');
+  assert.equal(stop.title, '大溪和平老街（新）');
+  assert.equal(stop.category, 'sight');
+  // Trip-specific fields must remain untouched
+  assert.equal(stop.timeSlot, '10:00');
+  assert.equal(stop.transportNote, '停河濱停車場');
+  assert.equal(stop.locked, true);
+
+  // Calling again should detect zero further changes
+  assert.equal(reconcileTripsWithSpots(trips, spots).changedTrips.length, 0);
+});
+
+test('buildSmartTripDraft infers destination, daysCount, and title from filtered subset', () => {
+  const taoyuanSpots = [
+    { id: '1', destination: '桃園' },
+    { id: '2', destination: '桃園' },
+    { id: '3', destination: '桃園' },
+  ];
+  const draft = buildSmartTripDraft(taoyuanSpots, '桃園', 'Family');
+  assert.equal(draft.destination, '桃園');
+  assert.equal(draft.daysCount, 1);
+  assert.ok(draft.title.includes('桃園'));
+
+  const mixed = [
+    { id: '1', destination: '日本' },
+    { id: '2', destination: '京都' },
+    { id: '3', destination: '京都' },
+    { id: '4', destination: '大阪' },
+  ];
+  const mixedDraft = buildSmartTripDraft(mixed, 'all', 'Family');
+  assert.equal(mixedDraft.destination, '京都');
+  assert.equal(mixedDraft.daysCount, 2);
+  assert.equal(mixedDraft.title, '京都 2日出遊計畫');
 });
