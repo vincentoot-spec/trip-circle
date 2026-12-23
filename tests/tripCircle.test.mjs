@@ -45,8 +45,10 @@ import {
 } from '../src/itineraryImporter.mjs';
 import { deflateRawSync } from 'node:zlib';
 import {
+  extractFileForSpotLibrary,
   extractItineraryFromFile,
   parseCsvText,
+  parseSpotListRows,
   reconstructPdfPageLines,
 } from '../src/fileImporter.mjs';
 
@@ -903,4 +905,72 @@ test('extractItineraryFromFile handles PDF line reconstruction, scanned PDF erro
     () => extractItineraryFromFile({ name: 'old.xls', size: oleAb.byteLength, arrayBuffer: async () => oleAb }),
     /另存為新版/,
   );
+});
+
+test('extractFileForSpotLibrary parses generic CSV spot lists without a Day column', async () => {
+  const csv = '\ufeff餐廳名稱,地區,分類,地址,備註\n一蘭拉麵京都,京都,美食,京都市中京區,開到很晚\n京都大倉飯店,京都,住宿,京都市役所前,近地鐵站\n清水寺,京都,景點,東山區,賞楓必去';
+  const buf = Buffer.from(csv, 'utf8');
+  const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+
+  const direct = parseSpotListRows([
+    ['名稱', '地區', '分類', '地址', '備註'],
+    ['一蘭拉麵京都', '京都', '美食', '京都市中京區', '開到很晚'],
+  ]);
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].category, 'food');
+
+  const res = await extractFileForSpotLibrary({
+    name: 'kyoto_wishlist.csv',
+    size: ab.byteLength,
+    arrayBuffer: async () => ab,
+  });
+  assert.equal(res.formatLabel, 'CSV');
+  assert.equal(res.itinerary.ok, false);
+  assert.equal(res.candidateSpots.length, 3);
+  assert.equal(res.candidateSpots[0].category, 'food');
+  assert.equal(res.candidateSpots[1].category, 'stay');
+  assert.equal(res.candidateSpots[2].category, 'sight');
+  assert.equal(res.candidateSpots[0].destination, '京都');
+  assert.equal(res.summarySpot.destination, '京都');
+  assert.ok(res.summarySpot.summary.includes('3 筆地點清單'));
+});
+
+test('extractFileForSpotLibrary supports free-form Word notes and multi-day tours', async () => {
+  const freeDocXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <w:document><w:body>
+      <w:p><w:r><w:t>台南週末必吃美食筆記</w:t></w:r></w:p>
+      <w:p><w:r><w:t>國華街小卷米粉、牛肉湯跟老宅咖啡廳都很值得帶家人去吃。</w:t></w:r></w:p>
+    </w:body></w:document>`;
+  const freeAb = buildTestZip([['word/document.xml', freeDocXml]]);
+  const freeRes = await extractFileForSpotLibrary({
+    name: 'tainan_food.docx',
+    size: freeAb.byteLength,
+    arrayBuffer: async () => freeAb,
+  });
+  assert.equal(freeRes.itinerary.ok, false);
+  assert.equal(freeRes.candidateSpots.length, 0);
+  assert.equal(freeRes.summarySpot.destination, '台南');
+  assert.equal(freeRes.summarySpot.category, 'food');
+  assert.ok(freeRes.summarySpot.summary.includes('小卷米粉'));
+
+  const tourDocXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <w:document><w:body>
+      <w:p><w:r><w:t>西班牙朝聖之路精華</w:t></w:r></w:p>
+      <w:p><w:r><w:t>第1~2天 台北 ➔ 巴塞隆納 ➔ 奎爾公園</w:t></w:r></w:p>
+      <w:p><w:r><w:t>旅館：Sercotel Hotel Rosellon</w:t></w:r></w:p>
+      <w:p><w:r><w:t>第3天 聖家堂 ➔ 巴特婁之家</w:t></w:r></w:p>
+    </w:body></w:document>`;
+  const tourAb = buildTestZip([['word/document.xml', tourDocXml]]);
+  const tourRes = await extractFileForSpotLibrary({
+    name: 'spain_tour.docx',
+    size: tourAb.byteLength,
+    arrayBuffer: async () => tourAb,
+  });
+  assert.equal(tourRes.itinerary.ok, true);
+  assert.equal(tourRes.summarySpot.destination, '西班牙');
+  assert.ok(tourRes.summarySpot.notes.includes('Day 1'));
+  // Abstract departure flight stop should be excluded from candidateSpots
+  assert.ok(!tourRes.candidateSpots.some((s) => s.title.includes('搭機出發')));
+  assert.ok(tourRes.candidateSpots.some((s) => s.title.includes('奎爾公園')));
+  assert.ok(tourRes.candidateSpots.some((s) => s.title.includes('聖家堂')));
 });

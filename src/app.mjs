@@ -2,14 +2,14 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222h';
+} from './securityUtils.mjs?v=20261222i';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261222h';
+} from './tripScheduler.mjs?v=20261222i';
 import {
   callCloudApi,
   createLocalId,
@@ -18,14 +18,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222h';
+} from './apiClient.mjs?v=20261222i';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222h';
+} from './extensions.mjs?v=20261222i';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -34,7 +34,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222h';
+} from './expenseSplitter.mjs?v=20261222i';
 import {
   addDaysIso,
   buildGeocodeQueries,
@@ -50,20 +50,21 @@ import {
   getDayColor,
   isGeocodableStop,
   searchNominatimPlaces,
-} from './tripTools.mjs?v=20261222h';
+} from './tripTools.mjs?v=20261222i';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261222h';
+} from './smartClassifier.mjs?v=20261222i';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261222h';
+} from './itineraryImporter.mjs?v=20261222i';
 import {
+  extractFileForSpotLibrary,
   extractItineraryFromFile,
-} from './fileImporter.mjs?v=20261222h';
+} from './fileImporter.mjs?v=20261222i';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -114,6 +115,14 @@ const state = {
     status: '',
     statusType: 'info',
     parsed: null,
+  },
+  spotFileImport: {
+    loading: false,
+    savingBatch: false,
+    fileName: '',
+    status: '',
+    statusType: 'info',
+    result: null,
   },
   geoBatch: {
     running: false,
@@ -876,8 +885,8 @@ function renderSpotsView() {
         </div>
       </div>
 
-      <section class="quick-paste-card">
-        <h3 style="margin:0;font-size:1.02rem;color:var(--primary)">⚡ 貼網址一鍵秒存（自動分地區與類別）</h3>
+      <section class="quick-paste-card" id="spots-quick-card">
+        <h3 style="margin:0;font-size:1.02rem;color:var(--primary)">⚡ 貼網址／丟檔案一鍵收錄（自動分地區與類別）</h3>
         <form id="form-quick-paste" class="quick-paste-form">
           <textarea
             class="quick-paste-input"
@@ -889,7 +898,40 @@ function renderSpotsView() {
             ${state.quickSaving ? '⏳ 自動分析中...' : '⚡ 一鍵儲存並分類'}
           </button>
         </form>
-        <p class="dest-tag" style="margin:6px 0 0">支援部落格、新聞、YouTube、Google Maps 與 LINE 訊息（偶爾分類不準隨時可按卡片 ✏️ 修改）。</p>
+        <label class="spot-file-drop" id="spots-file-dropzone" for="spots-file-input">
+          <input type="file" id="spots-file-input" accept=".pdf,.docx,.pptx,.xlsx,.csv,.tsv,.txt,.md,.doc,.ppt,.xls" hidden ${state.spotFileImport.loading || state.spotFileImport.savingBatch ? 'disabled' : ''} />
+          <span>${state.spotFileImport.loading
+            ? `⏳ 正在裝置端解析「${escapeHtml(state.spotFileImport.fileName)}」…`
+            : '📂 或直接拖曳／點選檔案進來（PDF / Word / PPT / Excel / CSV）'}</span>
+        </label>
+        ${state.spotFileImport.status ? `
+          <div class="${state.spotFileImport.statusType === 'ok' ? 'banner-ok' : state.spotFileImport.statusType === 'error' ? 'banner-alert' : 'import-status-info'}" style="margin:8px 0 0">
+            <span>${escapeHtml(state.spotFileImport.status)}</span>
+          </div>` : ''}
+        ${state.spotFileImport.result ? (() => {
+          const sf = state.spotFileImport;
+          const sp = sf.result.summarySpot;
+          const candCount = Array.isArray(sf.result.candidateSpots) ? sf.result.candidateSpots.length : 0;
+          const hasPlan = Boolean(sf.result.itinerary?.ok);
+          return `
+            <div class="spot-file-preview">
+              <div class="form-grid-2">
+                <div><label class="field-label" for="spot-file-title">靈感名稱</label><input class="field-input" id="spot-file-title" maxlength="120" value="${escapeHtml(sp.title)}" /></div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                  <div><label class="field-label" for="spot-file-dest">地區</label><input class="field-input" id="spot-file-dest" maxlength="60" value="${escapeHtml(sp.destination)}" /></div>
+                  <div><label class="field-label" for="spot-file-cat">分類</label><select class="field-select" id="spot-file-cat">${Object.entries(CATEGORY_META).map(([k, v]) => `<option value="${k}" ${sp.category === k ? 'selected' : ''}>${v.emoji} ${v.label}</option>`).join('')}</select></div>
+                </div>
+              </div>
+              <p class="dest-tag" style="margin:0">${escapeHtml(sp.summary)}</p>
+              <div class="spot-file-actions">
+                <button type="button" class="btn-secondary btn-sm" id="btn-clear-spot-file" ${sf.savingBatch ? 'disabled' : ''}>取消</button>
+                <button type="button" class="btn-secondary btn-sm" id="btn-save-file-as-one-spot" ${sf.savingBatch ? 'disabled' : ''}>🔖 存成 1 張靈感</button>
+                ${candCount >= 2 ? `<button type="button" class="btn-primary btn-sm" id="btn-save-file-as-many-spots" ${sf.savingBatch ? 'disabled' : ''}>${sf.savingBatch ? '⏳ 收錄中…' : `📍 拆成 ${candCount} 張靈感`}</button>` : ''}
+                ${hasPlan ? `<button type="button" class="btn-ghost btn-sm" id="btn-file-to-trip-plan" ${sf.savingBatch ? 'disabled' : ''}>🗓️ 直接轉成出遊計畫</button>` : ''}
+              </div>
+            </div>`;
+        })() : ''}
+        <p class="dest-tag" style="margin:6px 0 0">支援網址、LINE 訊息與 PDF／Word／PPT／Excel／CSV（裝置端免費解析，不上傳雲端）。</p>
       </section>` : ''}
 
     ${destOptions.length > 0 ? `
@@ -2065,6 +2107,223 @@ function bindEvents() {
       state.quickSaving = false;
       showBanner('error', err instanceof Error ? err.message : '一鍵儲存失敗，請稍後再試。');
     }
+  });
+
+  const handleSpotFile = async (file) => {
+    if (!file || state.spotFileImport.loading || state.spotFileImport.savingBatch) return;
+    state.spotFileImport = {
+      loading: true,
+      savingBatch: false,
+      fileName: String(file.name || '未命名檔案'),
+      status: `正在裝置端解析「${file.name}」...`,
+      statusType: 'info',
+      result: null,
+    };
+    render();
+    try {
+      const res = await extractFileForSpotLibrary(file);
+      const candCount = res.candidateSpots.length;
+      let statusMsg = `[${res.formatLabel}] 已擷取文件重點！確認名稱與地區後即可存入靈感庫。`;
+      if (res.itinerary?.ok) {
+        statusMsg = `[${res.formatLabel}] 偵測到 ${res.itinerary.summaryStats.daysCount} 天行程與 ${candCount} 個景點！可存成 1 張總覽卡、拆成多張靈感，或直接轉成出遊計畫。`;
+      } else if (candCount >= 2) {
+        statusMsg = `[${res.formatLabel}] 偵測到 ${candCount} 筆地點清單！可存成 1 張總覽卡，或一鍵拆成 ${candCount} 張靈感卡片。`;
+      }
+      state.spotFileImport = {
+        loading: false,
+        savingBatch: false,
+        fileName: res.fileName,
+        status: statusMsg,
+        statusType: 'ok',
+        result: res,
+      };
+    } catch (err) {
+      state.spotFileImport = {
+        loading: false,
+        savingBatch: false,
+        fileName: String(file.name || ''),
+        status: err instanceof Error ? err.message : '檔案解析失敗，請確認格式。',
+        statusType: 'error',
+        result: null,
+      };
+    }
+    render();
+  };
+
+  document.getElementById('spots-file-input')?.addEventListener('change', (e) => {
+    const file = e.target?.files?.[0];
+    if (file) void handleSpotFile(file);
+  });
+
+  ['spots-file-dropzone', 'spots-quick-card'].forEach((elId) => {
+    const zone = document.getElementById(elId);
+    if (!zone) return;
+    zone.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer?.types?.includes('Files')) return;
+      e.preventDefault();
+      zone.classList.add('is-dragover');
+    });
+    zone.addEventListener('dragleave', (e) => {
+      if (e.currentTarget === e.target || !zone.contains(e.relatedTarget)) {
+        zone.classList.remove('is-dragover');
+      }
+    });
+    zone.addEventListener('drop', (e) => {
+      if (!e.dataTransfer?.files?.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.remove('is-dragover');
+      const file = e.dataTransfer.files[0];
+      if (file) void handleSpotFile(file);
+    });
+  });
+
+  const syncSpotFilePreviewFromDom = () => {
+    const sp = state.spotFileImport.result?.summarySpot;
+    if (!sp) return;
+    const titleEl = document.getElementById('spot-file-title');
+    const destEl = document.getElementById('spot-file-dest');
+    const catEl = document.getElementById('spot-file-cat');
+    if (titleEl && titleEl.value.trim()) sp.title = titleEl.value.trim();
+    if (destEl && destEl.value.trim()) sp.destination = destEl.value.trim();
+    if (catEl) sp.category = catEl.value;
+  };
+
+  document.getElementById('spot-file-title')?.addEventListener('input', (e) => {
+    if (state.spotFileImport.result?.summarySpot) {
+      state.spotFileImport.result.summarySpot.title = e.target.value;
+    }
+  });
+  document.getElementById('spot-file-dest')?.addEventListener('input', (e) => {
+    if (state.spotFileImport.result?.summarySpot) {
+      state.spotFileImport.result.summarySpot.destination = e.target.value;
+    }
+  });
+  document.getElementById('spot-file-cat')?.addEventListener('change', (e) => {
+    if (state.spotFileImport.result?.summarySpot) {
+      state.spotFileImport.result.summarySpot.category = e.target.value;
+    }
+  });
+  document.getElementById('btn-clear-spot-file')?.addEventListener('click', () => {
+    state.spotFileImport = { loading: false, savingBatch: false, fileName: '', status: '', statusType: 'info', result: null };
+    render();
+  });
+
+  document.getElementById('btn-save-file-as-one-spot')?.addEventListener('click', async () => {
+    syncSpotFilePreviewFromDom();
+    const res = state.spotFileImport.result;
+    if (!res?.summarySpot) return;
+    const spot = {
+      id: createLocalId('spt'),
+      circleId: state.activeCircleId,
+      authorName: state.cfg.displayName || '我',
+      authorId: getActorId(),
+      ...res.summarySpot,
+      title: String(res.summarySpot.title || '匯入的旅遊文件').trim().slice(0, 120),
+      destination: String(res.summarySpot.destination || '待分類地區').trim().slice(0, 60),
+      voterIds: [getActorId()],
+      voteCount: 1,
+    };
+    state.spotFileImport.savingBatch = true;
+    render();
+    try {
+      if (state.cfg.mode === 'cloud') {
+        const apiRes = await callCloudApi(state.cfg, 'addSpot', { spot });
+        spot.id = apiRes.id;
+      }
+      state.data.spots.push(spot);
+      persistLocal();
+      state.filterDest = 'all';
+      state.filterCat = 'all';
+      state.spotFileImport = { loading: false, savingBatch: false, fileName: '', status: '', statusType: 'info', result: null };
+      const catLabel = CATEGORY_META[spot.category]?.label || '景點';
+      showBanner('ok', `✅ 已將檔案收錄為「${spot.title}」➔ 【${spot.destination} · ${catLabel}】`);
+    } catch (err) {
+      state.spotFileImport.savingBatch = false;
+      state.spotFileImport.statusType = 'error';
+      state.spotFileImport.status = err instanceof Error ? err.message : '儲存失敗，請稍後再試。';
+      render();
+    }
+  });
+
+  document.getElementById('btn-save-file-as-many-spots')?.addEventListener('click', async () => {
+    syncSpotFilePreviewFromDom();
+    const res = state.spotFileImport.result;
+    const candidates = Array.isArray(res?.candidateSpots) ? res.candidateSpots : [];
+    if (candidates.length === 0) return;
+
+    const existingTitles = new Set(
+      state.data.spots
+        .filter((s) => s.circleId === state.activeCircleId)
+        .map((s) => String(s.title || '').trim().toLowerCase()),
+    );
+    const toAdd = candidates.filter((c) => !existingTitles.has(String(c.title || '').trim().toLowerCase()));
+    const skipped = candidates.length - toAdd.length;
+    if (toAdd.length === 0) {
+      state.spotFileImport.statusType = 'info';
+      state.spotFileImport.status = '這份檔案裡的地點都已經在靈感庫裡囉！';
+      render();
+      return;
+    }
+
+    state.spotFileImport.savingBatch = true;
+    state.spotFileImport.statusType = 'info';
+    state.spotFileImport.status = `正在批次收錄 0 / ${toAdd.length}...`;
+    render();
+
+    let saved = 0;
+    try {
+      for (const item of toAdd) {
+        const spot = {
+          id: createLocalId('spt'),
+          circleId: state.activeCircleId,
+          authorName: state.cfg.displayName || '我',
+          authorId: getActorId(),
+          ...item,
+          voterIds: [getActorId()],
+          voteCount: 1,
+        };
+        if (state.cfg.mode === 'cloud') {
+          const apiRes = await callCloudApi(state.cfg, 'addSpot', { spot });
+          spot.id = apiRes.id;
+        }
+        state.data.spots.push(spot);
+        saved += 1;
+        const statusSpan = document.querySelector('#spots-quick-card .import-status-info span');
+        if (statusSpan) statusSpan.textContent = `正在批次收錄 ${saved} / ${toAdd.length}...`;
+      }
+      persistLocal();
+      state.filterDest = 'all';
+      state.filterCat = 'all';
+      state.spotFileImport = { loading: false, savingBatch: false, fileName: '', status: '', statusType: 'info', result: null };
+      showBanner('ok', `✅ 已批次收錄 ${saved} 張靈感卡片${skipped > 0 ? `（略過 ${skipped} 張重複項目）` : ''}！`);
+    } catch (err) {
+      persistLocal();
+      state.spotFileImport.savingBatch = false;
+      state.spotFileImport.statusType = 'error';
+      state.spotFileImport.status = `已先收錄 ${saved} 張，其餘失敗：${err instanceof Error ? err.message : '儲存失敗'}`;
+      render();
+    }
+  });
+
+  document.getElementById('btn-file-to-trip-plan')?.addEventListener('click', () => {
+    syncSpotFilePreviewFromDom();
+    const res = state.spotFileImport.result;
+    if (!res?.itinerary?.ok) return;
+    const stats = res.itinerary.summaryStats;
+    state.tourImport = {
+      ...state.tourImport,
+      wizardMode: 'import',
+      fileName: res.fileName,
+      rawText: String(res.extractedText || '').slice(0, 30000),
+      parsed: res.itinerary,
+      statusType: 'ok',
+      status: `[${res.formatLabel}] 已成功解析：共 ${stats.daysCount} 天、${stats.stopsCount} 個站點、${stats.flightsCount} 筆航班、${stats.hotelsCount} 間住宿！請確認下方預覽後點「匯入並建立」。`,
+    };
+    state.spotFileImport = { loading: false, savingBatch: false, fileName: '', status: '', statusType: 'info', result: null };
+    state.view = 'trips';
+    state.creatingTrip = true;
+    render();
   });
 
   document.querySelectorAll('[data-dest]').forEach((el) => {

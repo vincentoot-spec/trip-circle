@@ -1,5 +1,7 @@
 import { parseAgencyItineraryText } from './itineraryImporter.mjs';
+import { sanitizeHttpUrl } from './securityUtils.mjs';
 import { classifyCategory, detectDestination } from './smartClassifier.mjs';
+import { isGeocodableStop } from './tripTools.mjs';
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 600;
@@ -789,11 +791,7 @@ function cleanFileBaseName(fileName) {
     .slice(0, 100);
 }
 
-/**
- * Extracts and parses a travel itinerary from PDF, Word (.docx), PowerPoint (.pptx),
- * Excel (.xlsx), CSV/TSV, or plain text files entirely on the user's device.
- */
-export async function extractItineraryFromFile(file, options = {}) {
+async function readSupportedFileContent(file, options = {}) {
   if (!file || typeof file.arrayBuffer !== 'function') {
     throw new Error('找不到有效的檔案內容。');
   }
@@ -818,44 +816,248 @@ export async function extractItineraryFromFile(file, options = {}) {
   const fallbackTitle = cleanFileBaseName(fileName);
   let extractedText = '';
   let formatLabel = '檔案';
-  let parsed = null;
+  let rows = null;
 
   if (ext === 'pdf' || isPdfHeader(bytes)) {
     formatLabel = 'PDF';
     extractedText = await extractPdfText(bytes, options);
-    parsed = parseAgencyItineraryText(extractedText, { fallbackTitle });
   } else if (ext === 'docx') {
     if (!isZipHeader(bytes)) throw new Error('這不是有效的 Word .docx 檔案。');
     formatLabel = 'Word';
     extractedText = await extractDocxText(bytes);
-    parsed = parseAgencyItineraryText(extractedText, { fallbackTitle });
   } else if (ext === 'pptx') {
     if (!isZipHeader(bytes)) throw new Error('這不是有效的 PowerPoint .pptx 檔案。');
     formatLabel = 'PowerPoint';
     extractedText = await extractPptxText(bytes);
-    parsed = parseAgencyItineraryText(extractedText, { fallbackTitle });
   } else if (ext === 'xlsx') {
     if (!isZipHeader(bytes)) throw new Error('這不是有效的 Excel .xlsx 檔案。');
     formatLabel = 'Excel';
-    const { rows, flatText } = await extractXlsxRows(bytes);
-    extractedText = flatText;
-    parsed = parseTabularItineraryRows(rows, { fallbackTitle })
-      || parseAgencyItineraryText(flatText, { fallbackTitle });
+    const res = await extractXlsxRows(bytes);
+    rows = res.rows;
+    extractedText = res.flatText;
   } else if (ext === 'csv' || ext === 'tsv') {
     formatLabel = ext.toUpperCase();
     const rawText = decodeTextBytes(bytes);
     const delimiter = ext === 'tsv' ? '\t' : ',';
-    const rows = parseCsvText(rawText, delimiter);
-    extractedText = rows.map((r) => r.filter(Boolean).join('  ')).filter(Boolean).join('\n');
-    parsed = parseTabularItineraryRows(rows, { fallbackTitle })
-      || parseAgencyItineraryText(extractedText || rawText, { fallbackTitle });
+    rows = parseCsvText(rawText, delimiter);
+    extractedText = rows.map((r) => r.filter(Boolean).join('  ')).filter(Boolean).join('\n') || rawText;
   } else if (ext === 'txt' || ext === 'md') {
     formatLabel = '文字檔';
     extractedText = decodeTextBytes(bytes);
-    parsed = parseAgencyItineraryText(extractedText, { fallbackTitle });
   } else {
     throw new Error('支援的格式：PDF（.pdf）、Word（.docx）、PPT（.pptx）、Excel（.xlsx）、CSV／TSV 與文字檔（.txt）。');
   }
 
+  return { formatLabel, fileName, fallbackTitle, extractedText: String(extractedText || '').trim(), rows };
+}
+
+/**
+ * Extracts and parses a travel itinerary from PDF, Word (.docx), PowerPoint (.pptx),
+ * Excel (.xlsx), CSV/TSV, or plain text files entirely on the user's device.
+ */
+export async function extractItineraryFromFile(file, options = {}) {
+  const { formatLabel, fileName, fallbackTitle, extractedText, rows } =
+    await readSupportedFileContent(file, options);
+  const parsed = rows
+    ? (parseTabularItineraryRows(rows, { fallbackTitle })
+      || parseAgencyItineraryText(extractedText, { fallbackTitle }))
+    : parseAgencyItineraryText(extractedText, { fallbackTitle });
+
   return { parsed, extractedText, formatLabel, fileName };
+}
+
+const SPOT_TITLE_HEADER_RE = /^(?:景點|餐廳|美食|店家|地點|景點名稱|餐廳名稱|飯店名稱|住宿名稱|店家名稱|名稱|店名|飯店|住宿|項目|標題|place|spot|name|title)$/i;
+const SPOT_DEST_HEADER_RE = /^(?:地區|區域|城市|縣市|國家|目的地|destination|city|region|area)$/i;
+const SPOT_CAT_HEADER_RE = /^(?:分類|類別|類型|category|type)$/i;
+const SPOT_ADDR_HEADER_RE = /^(?:地址|位置|address|location)$/i;
+const SPOT_URL_HEADER_RE = /^(?:網址|連結|網站|url|link)$/i;
+const SPOT_NOTE_HEADER_RE = /^(?:備註|說明|筆記|推薦|介紹|notes?|memo|remark|summary)$/i;
+
+function normalizeSpotCategoryLabel(rawLabel, fallbackText) {
+  const s = String(rawLabel || '').trim().toLowerCase();
+  if (/美食|餐廳|小吃|咖啡|food|restaurant|cafe/.test(s)) return 'food';
+  if (/住宿|飯店|酒店|民宿|旅館|stay|hotel|hostel/.test(s)) return 'stay';
+  if (/體驗|活動|健行|行程|tour|experience/.test(s)) return 'experience';
+  if (/購物|伴手禮|商場|shopping|shop|mall/.test(s)) return 'shopping';
+  if (/景點|觀光|sight|attraction/.test(s)) return 'sight';
+  return classifyCategory(`${rawLabel} ${fallbackText}`);
+}
+
+/**
+ * Parses generic Excel/CSV spot lists (without a Day column) into ready-to-save Spot objects.
+ */
+export function parseSpotListRows(rows, options = {}) {
+  if (!Array.isArray(rows) || rows.length < 2) return [];
+  const fallbackTitle = String(options.fallbackTitle || '').trim();
+  const searchLimit = Math.min(rows.length, 6);
+  let headerIdx = -1;
+  let cols = null;
+
+  for (let r = 0; r < searchLimit; r += 1) {
+    const row = rows[r];
+    if (!Array.isArray(row)) continue;
+    const found = { title: -1, dest: -1, cat: -1, addr: -1, url: -1, note: -1 };
+    row.forEach((cell, cIdx) => {
+      const label = String(cell || '').replace(/\s+/g, '').trim();
+      if (!label) return;
+      if (found.title < 0 && SPOT_TITLE_HEADER_RE.test(label)) found.title = cIdx;
+      else if (found.dest < 0 && SPOT_DEST_HEADER_RE.test(label)) found.dest = cIdx;
+      else if (found.cat < 0 && SPOT_CAT_HEADER_RE.test(label)) found.cat = cIdx;
+      else if (found.addr < 0 && SPOT_ADDR_HEADER_RE.test(label)) found.addr = cIdx;
+      else if (found.url < 0 && SPOT_URL_HEADER_RE.test(label)) found.url = cIdx;
+      else if (found.note < 0 && SPOT_NOTE_HEADER_RE.test(label)) found.note = cIdx;
+    });
+    const matchedCount = Object.values(found).filter((idx) => idx >= 0).length;
+    const nonEmptyCount = row.filter((c) => String(c || '').trim().length > 0).length;
+    if (found.title >= 0 && (matchedCount >= 2 || nonEmptyCount === 1)) {
+      headerIdx = r;
+      cols = found;
+      break;
+    }
+  }
+
+  if (headerIdx < 0 || !cols) return [];
+
+  const spots = [];
+  const seen = new Set();
+  for (let r = headerIdx + 1; r < rows.length && spots.length < 30; r += 1) {
+    const row = rows[r] || [];
+    const title = String(row[cols.title] || '').trim().slice(0, 120);
+    if (!title) continue;
+    const key = title.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const rawDest = cols.dest >= 0 ? String(row[cols.dest] || '').trim() : '';
+    const rawCat = cols.cat >= 0 ? String(row[cols.cat] || '').trim() : '';
+    const address = cols.addr >= 0 ? String(row[cols.addr] || '').trim().slice(0, 200) : '';
+    const sourceUrl = cols.url >= 0 ? sanitizeHttpUrl(String(row[cols.url] || '').trim()) : '';
+    const notes = cols.note >= 0 ? String(row[cols.note] || '').trim().slice(0, 950) : '';
+
+    const detectedDest = rawDest
+      || (() => {
+        const d = detectDestination(`${title} ${address} ${fallbackTitle}`, sourceUrl);
+        return d !== '待分類地區' ? d : '待分類地區';
+      })();
+    const category = normalizeSpotCategoryLabel(rawCat, `${title} ${notes}`);
+
+    spots.push({
+      title,
+      destination: detectedDest.slice(0, 60),
+      category,
+      sourceUrl,
+      imageUrl: '',
+      summary: (notes || address).slice(0, 350),
+      notes: notes && notes !== (notes || address).slice(0, 350) ? notes : '',
+      address,
+      hasCoords: false,
+      lat: 0,
+      lng: 0,
+    });
+  }
+
+  return spots;
+}
+
+function pickCleanDocHeading(text, fallbackTitle) {
+  const lines = String(text || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 4 && l.length <= 80 && !/^https?:\/\//i.test(l) && !/^20\d{2}[/.\-年]/.test(l));
+  return lines[0] || fallbackTitle || '匯入的旅遊文件';
+}
+
+/**
+ * Extracts a file for the Inspiration Library:
+ * - Always returns a `summarySpot` (works for ANY non-empty PDF/Word/PPT/Excel/CSV/TXT).
+ * - Also extracts `candidateSpots` (up to 30) from multi-day itineraries OR Excel/CSV spot lists.
+ * - Returns `itinerary` so users can jump straight into creating a trip plan when days are detected.
+ */
+export async function extractFileForSpotLibrary(file, options = {}) {
+  const { formatLabel, fileName, fallbackTitle, extractedText, rows } =
+    await readSupportedFileContent(file, options);
+
+  if (!extractedText && (!rows || rows.length === 0)) {
+    throw new Error('檔案裡面沒有讀到可用的文字內容。');
+  }
+
+  const itinerary = rows
+    ? (parseTabularItineraryRows(rows, { fallbackTitle })
+      || parseAgencyItineraryText(extractedText, { fallbackTitle }))
+    : parseAgencyItineraryText(extractedText, { fallbackTitle });
+
+  let candidateSpots = [];
+  if (itinerary?.ok) {
+    const seen = new Set();
+    for (const day of itinerary.days || []) {
+      for (const st of day.stops || []) {
+        if (!isGeocodableStop(st)) continue;
+        const cleanTitle = String(st.title || '').trim().slice(0, 120);
+        const key = cleanTitle.toLowerCase();
+        if (!cleanTitle || seen.has(key)) continue;
+        seen.add(key);
+        candidateSpots.push({
+          title: cleanTitle,
+          destination: (st.destination || itinerary.destination || '待分類地區').slice(0, 60),
+          category: st.category || classifyCategory(cleanTitle),
+          sourceUrl: '',
+          imageUrl: '',
+          summary: [`Day ${day.dayNumber}`, st.transportNote || ''].filter(Boolean).join(' · ').slice(0, 350),
+          notes: String(st.notes || '').slice(0, 950),
+          address: String(st.address || '').slice(0, 200),
+          hasCoords: false,
+          lat: 0,
+          lng: 0,
+        });
+        if (candidateSpots.length >= 30) break;
+      }
+      if (candidateSpots.length >= 30) break;
+    }
+  } else if (rows) {
+    candidateSpots = parseSpotListRows(rows, { fallbackTitle });
+  }
+
+  const docTitle = (itinerary?.ok ? itinerary.title : pickCleanDocHeading(extractedText, fallbackTitle)).slice(0, 120);
+  const detectedDest = itinerary?.ok
+    ? itinerary.destination
+    : detectDestination(`${docTitle}\n${extractedText.slice(0, 2000)}`);
+  const docDest = (detectedDest || '待分類地區').slice(0, 60);
+  const docCategory = itinerary?.ok
+    ? 'experience'
+    : classifyCategory(`${docTitle}\n${extractedText.slice(0, 1500)}`);
+
+  let summary = '';
+  let notes = '';
+  if (itinerary?.ok) {
+    const dayPreview = (itinerary.days || []).slice(0, 3).map((d) => d.title || `Day ${d.dayNumber}`).join('／');
+    const st = itinerary.summaryStats;
+    summary = `[${formatLabel}] 共 ${st.daysCount} 天行程（${dayPreview}${st.daysCount > 3 ? '…' : ''}），含 ${st.flightsCount} 筆航班、${st.hotelsCount} 間住宿。`.slice(0, 380);
+    notes = (itinerary.days || [])
+      .map((d) => `${d.title || `Day ${d.dayNumber}`}`)
+      .join('\n')
+      .slice(0, 950);
+  } else if (candidateSpots.length > 0) {
+    summary = `[${formatLabel}] 偵測到 ${candidateSpots.length} 筆地點清單：${candidateSpots.slice(0, 5).map((s) => s.title).join('、')}${candidateSpots.length > 5 ? '…' : ''}`.slice(0, 380);
+    notes = candidateSpots.map((s) => `• ${s.title}${s.address ? `（${s.address}）` : ''}`).join('\n').slice(0, 950);
+  } else {
+    const flatPreview = extractedText.replace(/\s+/g, ' ').trim();
+    summary = `[${formatLabel}] ${flatPreview.slice(0, 340)}${flatPreview.length > 340 ? '…' : ''}`.slice(0, 380);
+    notes = extractedText.slice(0, 950);
+  }
+
+  const summarySpot = {
+    title: docTitle,
+    destination: docDest,
+    category: docCategory,
+    sourceUrl: '',
+    imageUrl: '',
+    summary,
+    notes,
+    address: '',
+    hasCoords: false,
+    lat: 0,
+    lng: 0,
+  };
+
+  return { formatLabel, fileName, extractedText, summarySpot, candidateSpots, itinerary };
 }
