@@ -6,6 +6,6 @@
   "description": "旅伴圈 TripCircle — 免綁卡 GitHub Pages ＋ Google 試算表強化防護版 ＋ 免金鑰 OpenStreetMap 旅遊協作 PWA",
   "scripts": {
     "test": "node --test tests/tripCircle.test.mjs",
-    "check": "node --check src/securityUtils.mjs && node --check src/tripScheduler.mjs && node --check src/expenseSplitter.mjs && node --check src/tripTools.mjs && node --check src/smartClassifier.mjs && node --check src/itineraryImporter.mjs && node --check src/apiClient.mjs && node --check src/extensions.mjs && node --check src/app.mjs"
+    "check": "node --check src/securityUtils.mjs && node --check src/tripScheduler.mjs && node --check src/expenseSplitter.mjs && node --check src/tripTools.mjs && node --check src/smartClassifier.mjs && node --check src/itineraryImporter.mjs && node --check src/fileImporter.mjs && node --check src/apiClient.mjs && node --check src/extensions.mjs && node --check src/app.mjs"
   }
 }

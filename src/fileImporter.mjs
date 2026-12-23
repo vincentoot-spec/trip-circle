@@ -1,0 +1,861 @@
+import { parseAgencyItineraryText } from './itineraryImporter.mjs';
+import { classifyCategory, detectDestination } from './smartClassifier.mjs';
+
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 600;
+const MAX_ENTRY_UNCOMP_BYTES = 8 * 1024 * 1024;
+const MAX_TOTAL_UNCOMP_BYTES = 12 * 1024 * 1024;
+const MAX_PDF_PAGES = 60;
+
+const PDFJS_VERSION = '4.10.38';
+const PDFJS_BASES = [
+  `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_VERSION}`,
+  `https://unpkg.com/pdfjs-dist@${PDFJS_VERSION}`,
+];
+
+const XML_ENTITIES = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+};
+
+function decodeXmlEntities(input) {
+  return String(input || '')
+    .replace(/&([a-zA-Z]+);/g, (full, name) => {
+      const key = name.toLowerCase();
+      return Object.prototype.hasOwnProperty.call(XML_ENTITIES, key) ? XML_ENTITIES[key] : full;
+    })
+    .replace(/&#(\d+);/g, (full, num) => {
+      const code = Number(num);
+      return Number.isInteger(code) && code >= 0x09 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : full;
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (full, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isInteger(code) && code >= 0x09 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : full;
+    });
+}
+
+function toUint8Array(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  return new Uint8Array();
+}
+
+function isOle2Header(bytes) {
+  return bytes.length >= 4
+    && bytes[0] === 0xd0
+    && bytes[1] === 0xcf
+    && bytes[2] === 0x11
+    && bytes[3] === 0xe0;
+}
+
+function isZipHeader(bytes) {
+  return bytes.length >= 4
+    && bytes[0] === 0x50
+    && bytes[1] === 0x4b
+    && (bytes[2] === 0x03 || bytes[2] === 0x05)
+    && (bytes[3] === 0x04 || bytes[3] === 0x06);
+}
+
+function isPdfHeader(bytes) {
+  return bytes.length >= 5
+    && bytes[0] === 0x25 // %
+    && bytes[1] === 0x50 // P
+    && bytes[2] === 0x44 // D
+    && bytes[3] === 0x46 // F
+    && bytes[4] === 0x2d; // -
+}
+
+function normalizeExtractedText(raw) {
+  return String(raw || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\u00a0]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+async function inflateRawBytes(compressed, maxBytes) {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('您的瀏覽器版本較舊，不支援直接解壓縮 Office 檔案，請改用新版 Chrome／Safari／Edge 或改貼文字。');
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const stream = new Blob([compressed]).stream().pipeThrough(ds);
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors
+        }
+        throw new Error('壓縮檔案解壓後超過安全上限（8 MB），請精簡後再試。');
+      }
+      chunks.push(value);
+    }
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Pure native ZIP reader using the Central Directory so files written with
+ * data descriptors (Excel, Google Sheets, LibreOffice) decode reliably.
+ */
+export async function readZipEntries(rawBytes, filterFn = () => true) {
+  const bytes = toUint8Array(rawBytes);
+  if (bytes.length < 22) {
+    throw new Error('檔案內容損毀或不是有效的 Office ZIP 格式。');
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const minOffset = Math.max(0, bytes.length - 65557);
+  let eocdOffset = -1;
+  for (let i = bytes.length - 22; i >= minOffset; i -= 1) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('找不到 ZIP 目錄結構，檔案可能已損毀或加密。');
+  }
+
+  const cdEntries = view.getUint16(eocdOffset + 10, true);
+  const cdSize = view.getUint32(eocdOffset + 12, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+
+  if (cdEntries > MAX_ZIP_ENTRIES) {
+    throw new Error('檔案內部項目過多，超過安全解析上限。');
+  }
+  if (cdOffset + cdSize > bytes.length) {
+    throw new Error('ZIP 目錄範圍無效，檔案可能不完整。');
+  }
+
+  const utf8Decoder = new TextDecoder('utf-8');
+  const results = new Map();
+  let ptr = cdOffset;
+  let totalUncomp = 0;
+
+  for (let i = 0; i < cdEntries; i += 1) {
+    if (ptr + 46 > bytes.length || view.getUint32(ptr, true) !== 0x02014b50) {
+      break;
+    }
+    const flags = view.getUint16(ptr + 8, true);
+    const method = view.getUint16(ptr + 10, true);
+    const compSize = view.getUint32(ptr + 20, true);
+    const uncompSize = view.getUint32(ptr + 24, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localHeaderOffset = view.getUint32(ptr + 42, true);
+
+    const nameStart = ptr + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > bytes.length) break;
+    const fileName = utf8Decoder.decode(bytes.subarray(nameStart, nameEnd));
+    ptr = nameEnd + extraLen + commentLen;
+
+    if (!filterFn(fileName)) continue;
+
+    if (flags & 0x1) {
+      throw new Error('此 Office 檔案已加密（需要密碼），請先移除密碼保護後再匯入。');
+    }
+    if (uncompSize > MAX_ENTRY_UNCOMP_BYTES) {
+      throw new Error('檔案單頁內容超過安全上限（8 MB），請精簡後再試。');
+    }
+    if (totalUncomp + uncompSize > MAX_TOTAL_UNCOMP_BYTES) {
+      throw new Error('檔案解壓總量超過安全上限（12 MB），請拆分檔案後再試。');
+    }
+    if (localHeaderOffset + 30 > bytes.length || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+      throw new Error('Office 檔案內部標頭無效。');
+    }
+
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > bytes.length) {
+      throw new Error('Office 檔案資料不完整。');
+    }
+
+    const compressed = bytes.subarray(dataStart, dataEnd);
+    let plainBytes;
+    if (method === 0) {
+      if (compressed.byteLength > MAX_ENTRY_UNCOMP_BYTES) {
+        throw new Error('檔案內容超過安全上限（8 MB）。');
+      }
+      plainBytes = compressed;
+    } else if (method === 8) {
+      plainBytes = await inflateRawBytes(compressed, MAX_ENTRY_UNCOMP_BYTES);
+    } else {
+      throw new Error(`不支援的 Office 壓縮方式（method=${method}）。`);
+    }
+
+    totalUncomp += plainBytes.byteLength;
+    if (totalUncomp > MAX_TOTAL_UNCOMP_BYTES) {
+      throw new Error('檔案解壓總量超過安全上限（12 MB），請拆分檔案後再試。');
+    }
+    results.set(fileName, utf8Decoder.decode(plainBytes));
+  }
+
+  return results;
+}
+
+export async function extractDocxText(rawBytes) {
+  const entries = await readZipEntries(rawBytes, (name) => name === 'word/document.xml');
+  const xml = entries.get('word/document.xml');
+  if (!xml) {
+    throw new Error('找不到 Word 文件主內容（word/document.xml），請確認檔案未損毀。');
+  }
+  const withBreaks = xml
+    .replace(/<w:br\b[^>]*\/>/gi, '\n')
+    .replace(/<w:tab\b[^>]*\/>/gi, '  ')
+    .replace(/<\/w:tc>/gi, '  ')
+    .replace(/<\/w:tr>/gi, '\n')
+    .replace(/<\/w:p>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  return normalizeExtractedText(decodeXmlEntities(withBreaks));
+}
+
+export async function extractPptxText(rawBytes) {
+  const entries = await readZipEntries(
+    rawBytes,
+    (name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name),
+  );
+  if (entries.size === 0) {
+    throw new Error('找不到 PowerPoint 投影片內容，請確認為有效的 .pptx 檔案。');
+  }
+  const sortedNames = [...entries.keys()].sort((a, b) => {
+    const na = Number((a.match(/slide(\d+)\.xml$/i) || [])[1] || 0);
+    const nb = Number((b.match(/slide(\d+)\.xml$/i) || [])[1] || 0);
+    return na - nb;
+  });
+
+  const slideTexts = sortedNames.map((name) => {
+    const xml = entries.get(name) || '';
+    const withBreaks = xml
+      .replace(/<a:br\b[^>]*\/>/gi, '\n')
+      .replace(/<a:tab\b[^>]*\/>/gi, '  ')
+      .replace(/<\/a:tc>/gi, '  ')
+      .replace(/<\/a:tr>/gi, '\n')
+      .replace(/<\/a:p>/gi, '\n')
+      .replace(/<[^>]+>/g, '');
+    return normalizeExtractedText(decodeXmlEntities(withBreaks));
+  }).filter(Boolean);
+
+  return slideTexts.join('\n\n');
+}
+
+function colLettersToIndex(letters) {
+  let idx = 0;
+  const upper = String(letters || '').toUpperCase();
+  for (let i = 0; i < upper.length; i += 1) {
+    idx = idx * 26 + (upper.charCodeAt(i) - 64);
+  }
+  return Math.max(0, idx - 1);
+}
+
+function parseSharedStrings(xml) {
+  if (!xml) return [];
+  const out = [];
+  const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/gi;
+  let siMatch;
+  while ((siMatch = siRe.exec(xml)) !== null) {
+    const body = siMatch[1];
+    // Skip phonetic ruby runs (<rPh>...</rPh>) so Japanese/Chinese readings don't pollute text
+    const cleanBody = body.replace(/<rPh\b[^>]*>[\s\S]*?<\/rPh>/gi, '');
+    const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/gi;
+    let tMatch;
+    let joined = '';
+    while ((tMatch = tRe.exec(cleanBody)) !== null) {
+      joined += decodeXmlEntities(tMatch[1]);
+    }
+    out.push(joined.trim());
+  }
+  return out;
+}
+
+export async function extractXlsxRows(rawBytes) {
+  const entries = await readZipEntries(
+    rawBytes,
+    (name) => name === 'xl/sharedStrings.xml' || /^xl\/worksheets\/sheet\d+\.xml$/i.test(name),
+  );
+  const sharedStrings = parseSharedStrings(entries.get('xl/sharedStrings.xml') || '');
+  const sheetNames = [...entries.keys()]
+    .filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(name))
+    .sort((a, b) => {
+      const na = Number((a.match(/sheet(\d+)\.xml$/i) || [])[1] || 0);
+      const nb = Number((b.match(/sheet(\d+)\.xml$/i) || [])[1] || 0);
+      return na - nb;
+    });
+
+  if (sheetNames.length === 0) {
+    throw new Error('找不到 Excel 工作表內容，請確認為有效的 .xlsx 檔案。');
+  }
+
+  const allRows = [];
+  for (const sheetName of sheetNames) {
+    const xml = entries.get(sheetName) || '';
+    const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/gi;
+    let rowMatch;
+    while ((rowMatch = rowRe.exec(xml)) !== null) {
+      const rowXml = rowMatch[1];
+      const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi;
+      const row = [];
+      let fallbackCol = 0;
+      let cellMatch;
+      while ((cellMatch = cellRe.exec(rowXml)) !== null) {
+        const attrs = cellMatch[1] || '';
+        const body = cellMatch[2] || '';
+        const refMatch = attrs.match(/\br="([A-Za-z]+)\d+"/);
+        const colIdx = refMatch ? colLettersToIndex(refMatch[1]) : fallbackCol;
+        fallbackCol = colIdx + 1;
+
+        const typeMatch = attrs.match(/\bt="([^"]+)"/);
+        const cellType = typeMatch ? typeMatch[1] : '';
+        let val = '';
+
+        if (cellType === 'inlineStr') {
+          const tMatches = body.match(/<t\b[^>]*>[\s\S]*?<\/t>/gi) || [];
+          val = tMatches.map((tag) => decodeXmlEntities(tag.replace(/<[^>]+>/g, ''))).join('');
+        } else {
+          const vMatch = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i);
+          const rawV = vMatch ? decodeXmlEntities(vMatch[1]) : '';
+          if (cellType === 's') {
+            val = sharedStrings[Number(rawV)] ?? '';
+          } else {
+            val = rawV;
+          }
+        }
+
+        while (row.length <= colIdx) row.push('');
+        row[colIdx] = String(val || '').replace(/\r?\n/g, ' ').trim();
+      }
+      if (row.some((cell) => cell.length > 0)) {
+        allRows.push(row);
+      }
+    }
+  }
+
+  const flatText = allRows
+    .map((row) => row.filter(Boolean).join('  '))
+    .filter(Boolean)
+    .join('\n');
+
+  return { rows: allRows, flatText };
+}
+
+export function decodeTextBytes(rawBytes) {
+  const bytes = toUint8Array(rawBytes);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\ufeff/, '');
+  } catch {
+    try {
+      return new TextDecoder('big5').decode(bytes).replace(/^\ufeff/, '');
+    } catch {
+      return new TextDecoder('utf-8').decode(bytes).replace(/^\ufeff/, '');
+    }
+  }
+}
+
+export function parseCsvText(rawText, delimiter = ',') {
+  const text = String(rawText || '').replace(/^\ufeff/, '').replace(/\r\n?/g, '\n');
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field.trim());
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field.trim());
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field.trim());
+    if (row.some((c) => c.length > 0)) rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * Reconstructs readable lines from pdf.js textContent items by grouping
+ * items that share the same baseline Y coordinate (within 3.5pt).
+ */
+export function reconstructPdfPageLines(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const buckets = [];
+
+  for (const item of items) {
+    const str = String(item?.str || '').replace(/\s+/g, ' ');
+    if (!str.trim()) continue;
+    const tr = Array.isArray(item?.transform) ? item.transform : [1, 0, 0, 1, 0, 0];
+    const x = Number(tr[4]) || 0;
+    const y = Number(tr[5]) || 0;
+
+    let bucket = buckets.find((b) => Math.abs(b.y - y) <= 3.5);
+    if (!bucket) {
+      bucket = { y, parts: [] };
+      buckets.push(bucket);
+    }
+    bucket.parts.push({ x, str });
+  }
+
+  buckets.sort((a, b) => b.y - a.y);
+  return buckets.map((bucket) => {
+    bucket.parts.sort((a, b) => a.x - b.x);
+    let line = '';
+    for (const part of bucket.parts) {
+      if (!line) {
+        line = part.str;
+      } else if (
+        /[\u4e00-\u9fff：，。；、（）「」『』【】]$/.test(line)
+        && /^[\u4e00-\u9fff：，。；、（）「」『』【】]/.test(part.str)
+      ) {
+        line += part.str;
+      } else if (/\s$/.test(line) || /^\s/.test(part.str)) {
+        line += part.str;
+      } else {
+        line += ` ${part.str}`;
+      }
+    }
+    return line.replace(/[ \t]{2,}/g, ' ').trim();
+  }).filter(Boolean);
+}
+
+async function defaultPdfjsLoader() {
+  let lastErr = null;
+  for (const base of PDFJS_BASES) {
+    try {
+      const mod = await import(`${base}/build/pdf.min.mjs`);
+      if (mod?.GlobalWorkerOptions) {
+        mod.GlobalWorkerOptions.workerSrc = `${base}/build/pdf.worker.min.mjs`;
+      }
+      return {
+        pdfjs: mod,
+        cMapUrl: `${base}/cmaps/`,
+        standardFontDataUrl: `${base}/standard_fonts/`,
+      };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new Error(
+    `無法載入免費 PDF 解析元件（可能網路阻擋 CDN），請改用複製 PDF 文字貼到「方式 C」。${lastErr?.message ? ` (${lastErr.message})` : ''}`,
+  );
+}
+
+export async function extractPdfText(rawBytes, options = {}) {
+  const bytes = toUint8Array(rawBytes);
+  if (!isPdfHeader(bytes)) {
+    throw new Error('這不是有效的 PDF 檔案（缺少 %PDF- 檔頭）。');
+  }
+  const loader = options.pdfjsLoader || defaultPdfjsLoader;
+  const loaded = await loader();
+  const pdfjs = loaded?.pdfjs || loaded;
+  if (typeof pdfjs?.getDocument !== 'function') {
+    throw new Error('PDF 解析元件初始化失敗，請改貼文字。');
+  }
+
+  const loadingTask = pdfjs.getDocument({
+    data: bytes,
+    ...(loaded?.cMapUrl ? { cMapUrl: loaded.cMapUrl, cMapPacked: true } : {}),
+    ...(loaded?.standardFontDataUrl ? { standardFontDataUrl: loaded.standardFontDataUrl } : {}),
+  });
+  const pdf = await loadingTask.promise;
+  const pageCount = Math.min(Number(pdf?.numPages) || 0, MAX_PDF_PAGES);
+  const pageTexts = [];
+
+  for (let p = 1; p <= pageCount; p += 1) {
+    const page = await pdf.getPage(p);
+    const content = await page.getTextContent();
+    const lines = reconstructPdfPageLines(content?.items || []);
+    if (lines.length > 0) {
+      pageTexts.push(lines.join('\n'));
+    }
+  }
+
+  const fullText = pageTexts.join('\n\n').trim();
+  if (pageCount > 0 && fullText.length < 40) {
+    throw new Error(
+      '這份 PDF 看起來是「掃描圖片型 PDF」，瀏覽器無法直接抽字。免費解法：上傳到 Google 雲端硬碟 ➔ 按右鍵「以 Google 文件開啟」會自動辨識文字，再把文字貼到下方「方式 C」即可一鍵解析！',
+    );
+  }
+  return fullText;
+}
+
+const DAY_HEADER_RE = /^(?:天數|第幾天|天|日|day|days|日期)$/i;
+const TITLE_HEADER_RE = /^(?:行程|景點|地點|景點名稱|名稱|活動|內容|項目|站點|標題|place|spot|title|activity|itinerary)$/i;
+const TIME_HEADER_RE = /^(?:時間|時刻|時段|出發時間|time)$/i;
+const ADDR_HEADER_RE = /^(?:地址|位置|地點地址|address|location)$/i;
+const MEAL_HEADER_RE = /^(?:餐食|餐點|三餐|餐|meals?)$/i;
+const HOTEL_HEADER_RE = /^(?:住宿|旅館|飯店|酒店|hotel|stay|accommodation)$/i;
+const NOTE_HEADER_RE = /^(?:備註|說明|叮嚀|交通|交通備註|notes?|remark)$/i;
+
+function parseDayCell(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  const m = s.match(/(?:第\s*0?(\d{1,2})\s*[天日]|(?:day|d)\s*0?(\d{1,2})|^0?(\d{1,2})$)/i);
+  if (!m) return 0;
+  const n = Number(m[1] || m[2] || m[3]);
+  return Number.isInteger(n) && n >= 1 && n <= 90 ? n : 0;
+}
+
+function normalizeTimeCell(raw) {
+  const m = String(raw || '').trim().match(/(\d{1,2})\s*[:：]\s*(\d{2})/);
+  if (!m) return '';
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return '';
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function parseExcelOrIsoDate(raw) {
+  const s = String(raw || '').trim();
+  const m = s.match(/(20\d{2})\s*[/.\-年]\s*(\d{1,2})\s*[/.\-月]\s*(\d{1,2})\s*日?/);
+  if (m) {
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return `${m[1]}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+  return '';
+}
+
+function isPlaceholderHotelText(name) {
+  return /^(?:機上|豪華客機|飛機上|夜宿機上|溫暖的家|可愛的家|甜蜜的家|自理|敬請自理|無|X|-|—|\/)$/i.test(name)
+    || /豪華客機|夜宿機上|溫暖的家|甜蜜的家|機上休息/.test(name);
+}
+
+/**
+ * Parses structured Excel/CSV itinerary tables (e.g. Day | 時間 | 景點 | 地址 | 餐食 | 住宿 | 備註).
+ * Returns null if no recognizable tabular header row is present so caller falls back to text parser.
+ */
+export function parseTabularItineraryRows(rows, options = {}) {
+  if (!Array.isArray(rows) || rows.length < 2) return null;
+
+  let headerIdx = -1;
+  let cols = null;
+  const searchLimit = Math.min(rows.length, 6);
+
+  for (let r = 0; r < searchLimit; r += 1) {
+    const row = rows[r];
+    if (!Array.isArray(row)) continue;
+    const found = { day: -1, title: -1, time: -1, addr: -1, meal: -1, hotel: -1, note: -1 };
+    row.forEach((cell, cIdx) => {
+      const label = String(cell || '').replace(/\s+/g, '').trim();
+      if (!label) return;
+      if (found.day < 0 && DAY_HEADER_RE.test(label)) found.day = cIdx;
+      else if (found.title < 0 && TITLE_HEADER_RE.test(label)) found.title = cIdx;
+      else if (found.time < 0 && TIME_HEADER_RE.test(label)) found.time = cIdx;
+      else if (found.addr < 0 && ADDR_HEADER_RE.test(label)) found.addr = cIdx;
+      else if (found.meal < 0 && MEAL_HEADER_RE.test(label)) found.meal = cIdx;
+      else if (found.hotel < 0 && HOTEL_HEADER_RE.test(label)) found.hotel = cIdx;
+      else if (found.note < 0 && NOTE_HEADER_RE.test(label)) found.note = cIdx;
+    });
+    if (found.day >= 0 && found.title >= 0) {
+      headerIdx = r;
+      cols = found;
+      break;
+    }
+  }
+
+  if (headerIdx < 0 || !cols) return null;
+
+  let startDate = '';
+  for (let r = 0; r < headerIdx; r += 1) {
+    const hit = parseExcelOrIsoDate((rows[r] || []).join(' '));
+    if (hit) {
+      startDate = hit;
+      break;
+    }
+  }
+
+  const dayMap = new Map();
+  const hotelNights = [];
+  let lastDayNum = 0;
+  let validDataRows = 0;
+
+  for (let r = headerIdx + 1; r < rows.length; r += 1) {
+    const row = rows[r] || [];
+    const rawDay = String(row[cols.day] || '').trim();
+    const rawTitle = String(row[cols.title] || '').trim();
+    const rawTime = cols.time >= 0 ? String(row[cols.time] || '').trim() : '';
+    const rawAddr = cols.addr >= 0 ? String(row[cols.addr] || '').trim() : '';
+    const rawMeal = cols.meal >= 0 ? String(row[cols.meal] || '').trim() : '';
+    const rawHotel = cols.hotel >= 0 ? String(row[cols.hotel] || '').trim() : '';
+    const rawNote = cols.note >= 0 ? String(row[cols.note] || '').trim() : '';
+
+    if (!rawDay && !rawTitle && !rawHotel) continue;
+
+    if (!startDate && rawDay) {
+      const dateHit = parseExcelOrIsoDate(rawDay);
+      if (dateHit) startDate = dateHit;
+    }
+
+    let dayNum = parseDayCell(rawDay);
+    if (dayNum === 0) {
+      dayNum = lastDayNum > 0 ? lastDayNum : 1;
+    }
+    lastDayNum = dayNum;
+
+    if (!dayMap.has(dayNum)) {
+      dayMap.set(dayNum, { dayNumber: dayNum, title: `Day ${dayNum}`, stops: [], hotelName: '' });
+    }
+    const dayObj = dayMap.get(dayNum);
+
+    if (rawTitle) {
+      validDataRows += 1;
+      const timeSlot = normalizeTimeCell(rawTime) || `0${Math.min(9, 8 + dayObj.stops.length)}:30`;
+      const mealNote = rawMeal ? `🍽️ ${rawMeal}` : '';
+      const transportNote = [mealNote, rawNote].filter(Boolean).join(' · ').slice(0, 140);
+
+      // Split arrow-separated summaries when a row has no explicit time/address
+      const segments = (!rawTime && !rawAddr && /[➔→➡➜➤▶]/.test(rawTitle))
+        ? rawTitle.split(/\s*[➔→➡➜➤▶]\s*/).map((s) => s.trim()).filter(Boolean)
+        : [rawTitle];
+
+      const defaultSlots = ['08:30', '10:30', '13:00', '15:30', '17:30', '18:30'];
+      segments.slice(0, 8).forEach((seg, sIdx) => {
+        const category = /朝聖|健行|步道|出發|返抵|搭機/.test(seg) ? 'experience' : classifyCategory(seg);
+        dayObj.stops.push({
+          id: `file-d${dayNum}-s${dayObj.stops.length + 1}`,
+          spotId: '',
+          title: seg.slice(0, 100),
+          category,
+          destination: '',
+          timeSlot: normalizeTimeCell(rawTime) || defaultSlots[dayObj.stops.length] || timeSlot,
+          durationMins: category === 'stay' ? 60 : 90,
+          transportNote: sIdx === 0 ? transportNote : '',
+          notes: sIdx === 0 ? rawNote.slice(0, 260) : '',
+          address: rawAddr.slice(0, 200),
+          placeId: '',
+          sourceUrl: '',
+          hasCoords: false,
+          lat: 0,
+          lng: 0,
+          locked: false,
+        });
+      });
+    }
+
+    if (rawHotel && !isPlaceholderHotelText(rawHotel)) {
+      dayObj.hotelName = rawHotel.slice(0, 100);
+    }
+  }
+
+  if (validDataRows === 0) return null;
+
+  const maxDay = Math.min(90, Math.max(...dayMap.keys()));
+  const days = [];
+  for (let d = 1; d <= maxDay; d += 1) {
+    const entry = dayMap.get(d);
+    if (!entry) {
+      days.push({ dayNumber: d, title: `Day ${d}`, stops: [] });
+      continue;
+    }
+    if (entry.hotelName && !entry.stops.some((s) => s.category === 'stay' && s.title === entry.hotelName)) {
+      entry.stops.push({
+        id: `file-d${d}-stay`,
+        spotId: '',
+        title: entry.hotelName,
+        category: 'stay',
+        destination: '',
+        timeSlot: '19:30',
+        durationMins: 60,
+        transportNote: '表格安排住宿',
+        notes: '',
+        address: '',
+        placeId: '',
+        sourceUrl: '',
+        hasCoords: false,
+        lat: 0,
+        lng: 0,
+        locked: false,
+      });
+      hotelNights.push({ dayNum: d, name: entry.hotelName });
+    }
+    const summaryStops = entry.stops.filter((s) => s.category !== 'stay').slice(0, 3).map((s) => s.title).join(' → ');
+    days.push({
+      dayNumber: d,
+      title: summaryStops ? `Day ${d} · ${summaryStops}` : `Day ${d}`,
+      stops: entry.stops,
+    });
+  }
+
+  // Merge consecutive identical hotel nights
+  const mergedHotels = [];
+  for (const h of hotelNights) {
+    const prev = mergedHotels[mergedHotels.length - 1];
+    if (prev && prev.name.toLowerCase() === h.name.toLowerCase() && h.dayNum === prev.endDay + 1) {
+      prev.endDay = h.dayNum;
+    } else {
+      mergedHotels.push({ name: h.name, startDay: h.dayNum, endDay: h.dayNum });
+    }
+  }
+  const logistics = mergedHotels.map((h, idx) => ({
+    id: `file-hotel-${idx + 1}`,
+    kind: 'hotel',
+    title: h.name,
+    dateTimeLabel: h.startDay === h.endDay ? `Day ${h.startDay} 入住` : `Day ${h.startDay}–${h.endDay} 入住`,
+    confirmationCode: '',
+    address: h.name,
+    notes: '匯入檔案表格住宿',
+  }));
+
+  const fallbackTitle = String(options.fallbackTitle || '').trim();
+  const sampleText = [fallbackTitle, ...days.slice(0, 5).map((d) => d.title)].join(' ');
+  const detected = detectDestination(sampleText);
+  const destination = detected !== '待分類地區' ? detected : '共同出遊';
+  const title = fallbackTitle || `${destination} ${days.length}日行程表`;
+
+  days.forEach((d) => {
+    d.stops.forEach((s) => {
+      s.destination = destination;
+    });
+  });
+
+  return {
+    ok: true,
+    error: '',
+    title,
+    destination,
+    startDate,
+    daysCount: days.length,
+    days,
+    logistics,
+    sourceUrl: '',
+    summaryStats: {
+      daysCount: days.length,
+      stopsCount: days.reduce((sum, d) => sum + d.stops.length, 0),
+      flightsCount: 0,
+      hotelsCount: logistics.length,
+    },
+  };
+}
+
+function cleanFileBaseName(fileName) {
+  return String(fileName || '')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+}
+
+/**
+ * Extracts and parses a travel itinerary from PDF, Word (.docx), PowerPoint (.pptx),
+ * Excel (.xlsx), CSV/TSV, or plain text files entirely on the user's device.
+ */
+export async function extractItineraryFromFile(file, options = {}) {
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    throw new Error('找不到有效的檔案內容。');
+  }
+  const fileName = String(file.name || '未命名檔案');
+  const fileSize = Number(file.size) || 0;
+  if (fileSize > MAX_FILE_BYTES) {
+    throw new Error('檔案超過 20 MB 上限，請壓縮圖片或另存精簡版本後再匯入。');
+  }
+
+  const ext = (fileName.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
+  const bytes = toUint8Array(await file.arrayBuffer());
+  if (bytes.byteLength === 0) {
+    throw new Error('檔案內容是空的。');
+  }
+
+  if (ext === 'doc' || ext === 'ppt' || ext === 'xls' || isOle2Header(bytes)) {
+    throw new Error(
+      `目前不支援舊版二進位 Office 格式（.${ext || 'doc/ppt/xls'}）。請用 Office／Google 文件另存為新版 .docx／.pptx／.xlsx 或 PDF 後再丟進來即可！`,
+    );
+  }
+
+  const fallbackTitle = cleanFileBaseName(fileName);
+  let extractedText = '';
+  let formatLabel = '檔案';
+  let parsed = null;
+
+  if (ext === 'pdf' || isPdfHeader(bytes)) {
+    formatLabel = 'PDF';
+    extractedText = await extractPdfText(bytes, options);
+    parsed = parseAgencyItineraryText(extractedText, { fallbackTitle });
+  } else if (ext === 'docx') {
+    if (!isZipHeader(bytes)) throw new Error('這不是有效的 Word .docx 檔案。');
+    formatLabel = 'Word';
+    extractedText = await extractDocxText(bytes);
+    parsed = parseAgencyItineraryText(extractedText, { fallbackTitle });
+  } else if (ext === 'pptx') {
+    if (!isZipHeader(bytes)) throw new Error('這不是有效的 PowerPoint .pptx 檔案。');
+    formatLabel = 'PowerPoint';
+    extractedText = await extractPptxText(bytes);
+    parsed = parseAgencyItineraryText(extractedText, { fallbackTitle });
+  } else if (ext === 'xlsx') {
+    if (!isZipHeader(bytes)) throw new Error('這不是有效的 Excel .xlsx 檔案。');
+    formatLabel = 'Excel';
+    const { rows, flatText } = await extractXlsxRows(bytes);
+    extractedText = flatText;
+    parsed = parseTabularItineraryRows(rows, { fallbackTitle })
+      || parseAgencyItineraryText(flatText, { fallbackTitle });
+  } else if (ext === 'csv' || ext === 'tsv') {
+    formatLabel = ext.toUpperCase();
+    const rawText = decodeTextBytes(bytes);
+    const delimiter = ext === 'tsv' ? '\t' : ',';
+    const rows = parseCsvText(rawText, delimiter);
+    extractedText = rows.map((r) => r.filter(Boolean).join('  ')).filter(Boolean).join('\n');
+    parsed = parseTabularItineraryRows(rows, { fallbackTitle })
+      || parseAgencyItineraryText(extractedText || rawText, { fallbackTitle });
+  } else if (ext === 'txt' || ext === 'md') {
+    formatLabel = '文字檔';
+    extractedText = decodeTextBytes(bytes);
+    parsed = parseAgencyItineraryText(extractedText, { fallbackTitle });
+  } else {
+    throw new Error('支援的格式：PDF（.pdf）、Word（.docx）、PPT（.pptx）、Excel（.xlsx）、CSV／TSV 與文字檔（.txt）。');
+  }
+
+  return { parsed, extractedText, formatLabel, fileName };
+}

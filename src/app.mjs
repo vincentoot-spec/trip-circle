@@ -2,14 +2,14 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222g';
+} from './securityUtils.mjs?v=20261222h';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261222g';
+} from './tripScheduler.mjs?v=20261222h';
 import {
   callCloudApi,
   createLocalId,
@@ -18,14 +18,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222g';
+} from './apiClient.mjs?v=20261222h';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222g';
+} from './extensions.mjs?v=20261222h';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -34,7 +34,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222g';
+} from './expenseSplitter.mjs?v=20261222h';
 import {
   addDaysIso,
   buildGeocodeQueries,
@@ -50,17 +50,20 @@ import {
   getDayColor,
   isGeocodableStop,
   searchNominatimPlaces,
-} from './tripTools.mjs?v=20261222g';
+} from './tripTools.mjs?v=20261222h';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261222g';
+} from './smartClassifier.mjs?v=20261222h';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261222g';
+} from './itineraryImporter.mjs?v=20261222h';
+import {
+  extractItineraryFromFile,
+} from './fileImporter.mjs?v=20261222h';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -106,6 +109,7 @@ const state = {
     wizardMode: 'spots', // 'spots' | 'import'
     url: '',
     rawText: '',
+    fileName: '',
     loading: false,
     status: '',
     statusType: 'info',
@@ -1002,6 +1006,22 @@ function renderPlannerView() {
     const wizardBody = isImportMode
       ? `
         <div class="form-stack">
+          <div>
+            <span class="field-label">方式 A：直接丟檔案進來自動解析（裝置端免費解析，不上傳雲端）</span>
+            <label class="file-dropzone" id="import-file-dropzone" for="import-tour-file">
+              <input type="file" id="import-tour-file" accept=".pdf,.docx,.pptx,.xlsx,.csv,.tsv,.txt,.md,.doc,.ppt,.xls" hidden ${ti.loading ? 'disabled' : ''} />
+              <div class="file-dropzone-title">${ti.loading && ti.fileName ? `⏳ 正在解析「${escapeHtml(ti.fileName)}」…` : '📂 點此選擇檔案，或直接拖曳到這裡'}</div>
+              <div class="file-format-badges">
+                <span class="meta-tag meta-tag-person">PDF</span>
+                <span class="meta-tag">Word .docx</span>
+                <span class="meta-tag">PPT .pptx</span>
+                <span class="meta-tag">Excel .xlsx</span>
+                <span class="meta-tag">CSV / TXT</span>
+              </div>
+              <div class="dest-tag">${ti.fileName ? `目前檔案：${escapeHtml(ti.fileName)}` : '上限 20 MB · Excel／CSV 支援「天｜時間｜景點｜地址｜餐食｜住宿」表格或文字行程'}</div>
+            </label>
+          </div>
+          <div class="import-divider">或貼上旅行社網址自動抓取</div>
           ${urlSpots.length > 0 ? `
             <div>
               <span class="field-label">從目前旅遊圈快速帶入已收藏連結：</span>
@@ -1010,17 +1030,17 @@ function renderPlannerView() {
               </div>
             </div>` : ''}
           <div>
-            <label class="field-label" for="import-tour-url">方式 A：貼上旅行社團體行程網址（自動抓取每日行程＋航班＋住宿）</label>
+            <label class="field-label" for="import-tour-url">方式 B：貼上旅行社團體行程網址（自動抓取每日行程＋航班＋住宿）</label>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <input class="field-input" style="flex:1;min-width:220px" id="import-tour-url" type="url" placeholder="https://hillmont.tw/activities/camino2/" value="${escapeHtml(ti.url)}" />
               <button type="button" class="btn-secondary" id="btn-fetch-tour-url" ${ti.loading ? 'disabled' : ''}>${ti.loading ? '抓取解析中…' : '🔍 自動抓取行程'}</button>
             </div>
             <p class="dest-tag" style="margin:4px 0 0">自動解析參考航班、多日合併天數（如第1~2天）、餐食與旅館；自動略過注意事項與取消條款。</p>
           </div>
-          <div class="import-divider">或直接貼上行程文字（任何網站通用、免等更新後端）</div>
+          <div class="import-divider">或直接貼上行程文字（任何網站通用、掃描檔也適用）</div>
           <div>
-            <label class="field-label" for="import-tour-text">方式 B：複製旅行社網頁的「參考航班＋每日行程」貼在這裡</label>
-            <textarea class="field-textarea" id="import-tour-text" rows="5" placeholder="從旅行社網頁全選複製（或複製『參考航班＋每日行程』）貼在這裡，即可一鍵解析出完整天數、景點、餐食、飯店與航班！">${escapeHtml(ti.rawText)}</textarea>
+            <label class="field-label" for="import-tour-text">方式 C：複製旅行社網頁或文件的「參考航班＋每日行程」貼在這裡</label>
+            <textarea class="field-textarea" id="import-tour-text" rows="5" placeholder="從旅行社網頁、PDF 或文件全選複製（或複製『參考航班＋每日行程』）貼在這裡，即可一鍵解析出完整天數、景點、餐食、飯店與航班！">${escapeHtml(ti.rawText)}</textarea>
             <div style="display:flex;justify-content:flex-end;margin-top:8px">
               <button type="button" class="btn-secondary" id="btn-parse-tour-text">⚡ 解析文字行程</button>
             </div>
@@ -1093,9 +1113,9 @@ function renderPlannerView() {
       <div class="card-panel">
         <div class="section-bar">
           <div>
-            <h2 style="margin:0;font-size:1.2rem">${isImportMode ? '匯入旅行社團體行程' : '智慧產出出遊計畫'}</h2>
+            <h2 style="margin:0;font-size:1.2rem">${isImportMode ? '匯入檔案／旅行社行程' : '智慧產出出遊計畫'}</h2>
             <p class="dest-tag" style="margin:2px 0 0">${isImportMode
-              ? '貼上旅行社網址或複製行程文字，一鍵帶入完整天數、每日站點、餐食、住宿與參考航班。'
+              ? '支援上傳 PDF／Word／PPT／Excel／CSV，或貼上旅行社網址／文字，一鍵帶入完整行程、住宿與航班。'
               : scopeDest !== 'all'
                 ? `已依「${escapeHtml(scopeDest)}」預設勾選 ${primarySpots.length} 個靈感，名稱與目的地已智慧帶出（均可修改）。`
                 : '勾選想去靈感後，依地理位置自動分天並排好順路動線。'}</p>
@@ -1104,7 +1124,7 @@ function renderPlannerView() {
         </div>
         <div class="mode-tabs">
           <button type="button" class="mode-tab ${!isImportMode ? 'active' : ''}" data-wizard-mode="spots">✨ 從靈感庫勾選排程</button>
-          <button type="button" class="mode-tab ${isImportMode ? 'active' : ''}" data-wizard-mode="import">📄 匯入旅行社團體行程</button>
+          <button type="button" class="mode-tab ${isImportMode ? 'active' : ''}" data-wizard-mode="import">📄 匯入檔案／旅行社行程</button>
         </div>
         ${wizardBody}
       </div>`;
@@ -1432,7 +1452,7 @@ function renderPlannerView() {
           ${circleTrips.map((t) => `<button class="circle-chip ${t.id === activeTrip.id ? 'active' : ''}" data-select-trip="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button>`).join('')}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn-secondary" id="btn-open-import-wizard">📄 匯入團體行程</button>
+          <button class="btn-secondary" id="btn-open-import-wizard">📄 匯入檔案／行程</button>
           <button class="btn-primary" id="btn-open-wizard">＋ 產出新計畫</button>
         </div>
       </div>
@@ -2196,15 +2216,36 @@ function bindEvents() {
     }
   };
 
-  const applyParsedTourResult = (parsed) => {
+  const applyParsedTourResult = (parsed, labelPrefix = '') => {
     state.tourImport.parsed = parsed;
     if (parsed.ok) {
       const s = parsed.summaryStats;
       state.tourImport.statusType = 'ok';
-      state.tourImport.status = `已成功解析：共 ${s.daysCount} 天、${s.stopsCount} 個站點、${s.flightsCount} 筆航班、${s.hotelsCount} 間住宿！請確認下方預覽後點「匯入並建立」。`;
+      state.tourImport.status = `${labelPrefix}已成功解析：共 ${s.daysCount} 天、${s.stopsCount} 個站點、${s.flightsCount} 筆航班、${s.hotelsCount} 間住宿！請確認下方預覽後點「匯入並建立」。`;
     } else {
       state.tourImport.statusType = 'error';
-      state.tourImport.status = parsed.error || '未能解析出每日行程，請確認文字內容。';
+      state.tourImport.status = parsed.error || '未能解析出每日行程，請確認內容。';
+    }
+  };
+
+  const handleImportFile = async (file) => {
+    if (!file) return;
+    syncTourImportFromDom();
+    state.tourImport.fileName = String(file.name || '未命名檔案');
+    state.tourImport.loading = true;
+    state.tourImport.statusType = 'info';
+    state.tourImport.status = `正在於您的裝置端解析「${state.tourImport.fileName}」...`;
+    render();
+    try {
+      const res = await extractItineraryFromFile(file);
+      state.tourImport.rawText = String(res.extractedText || '').slice(0, 30000);
+      applyParsedTourResult(res.parsed, `[${res.formatLabel}] `);
+    } catch (err) {
+      state.tourImport.statusType = 'error';
+      state.tourImport.status = err instanceof Error ? err.message : '檔案解析失敗，請確認格式或改貼文字。';
+    } finally {
+      state.tourImport.loading = false;
+      render();
     }
   };
 
@@ -2298,11 +2339,32 @@ function bindEvents() {
     applyParsedTourResult(parsed);
     render();
   });
+  document.getElementById('import-tour-file')?.addEventListener('change', (e) => {
+    const file = e.target?.files?.[0];
+    if (file) void handleImportFile(file);
+  });
+  const dropzoneEl = document.getElementById('import-file-dropzone');
+  if (dropzoneEl) {
+    dropzoneEl.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzoneEl.classList.add('is-dragover');
+    });
+    dropzoneEl.addEventListener('dragleave', () => {
+      dropzoneEl.classList.remove('is-dragover');
+    });
+    dropzoneEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzoneEl.classList.remove('is-dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) void handleImportFile(file);
+    });
+  }
   document.getElementById('btn-clear-tour-import')?.addEventListener('click', () => {
     state.tourImport = {
       ...state.tourImport,
       url: '',
       rawText: '',
+      fileName: '',
       loading: false,
       status: '',
       statusType: 'info',
