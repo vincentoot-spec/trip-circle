@@ -549,12 +549,26 @@ function parseDayCell(raw) {
 }
 
 function normalizeTimeCell(raw) {
-  const m = String(raw || '').trim().match(/(\d{1,2})\s*[:：]\s*(\d{2})/);
-  if (!m) return '';
-  const hh = Number(m[1]);
-  const mm = Number(m[2]);
-  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return '';
-  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  const str = String(raw || '').trim();
+  const m = str.match(/(\d{1,2})\s*[:：]\s*(\d{2})/);
+  if (m) {
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+      return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    }
+    return '';
+  }
+  if (/^0?\.\d+$/.test(str)) {
+    const num = Number(str);
+    if (Number.isFinite(num) && num > 0 && num < 1) {
+      const totalMins = Math.round(num * 24 * 60);
+      if (totalMins >= 0 && totalMins < 24 * 60) {
+        return `${String(Math.floor(totalMins / 60)).padStart(2, '0')}:${String(totalMins % 60).padStart(2, '0')}`;
+      }
+    }
+  }
+  return '';
 }
 
 function parseExcelOrIsoDate(raw) {
@@ -1060,4 +1074,82 @@ export async function extractFileForSpotLibrary(file, options = {}) {
   };
 
   return { formatLabel, fileName, extractedText, summarySpot, candidateSpots, itinerary };
+}
+
+const IMPORT_TEMPLATES = {
+  itinerary_csv: {
+    kind: 'itinerary_csv',
+    fileName: '旅伴圈_出遊行程匯入範本.csv',
+    mimeType: 'text/csv;charset=utf-8;',
+    label: 'Excel/CSV 行程範本',
+    content: `\ufeff${[
+      '出發日期：2027/04/05,,,,,,',
+      '天,時間,景點,地址,餐食,住宿,備註',
+      'Day 1,14:00,清水寺 (Kiyomizu-dera),京都市東山區清水1-294,午／親子丼,京都大倉飯店 (Hotel Okura Kyoto),建議從五條坂走上去',
+      ',16:30,二年坂・三年坂,京都市東山區桝屋町,晚／祇園湯豆腐,,傍晚拍照最美',
+      'Day 2,09:00,伏見稻荷大社,京都市伏見區深草藪之內町68,早／飯店內,京都大倉飯店 (Hotel Okura Kyoto),搭京阪本線直達',
+      ',13:30,錦市場,京都市中京區西大文字町,午／市場小吃,,週三部分攤位公休',
+      'Day 3,10:00,嵐山渡月橋,京都市右京區嵐山,早／飯店內 午／蕎麥麵,溫暖的家,下午搭 HARUKA 去關西機場',
+    ].join('\r\n')}`,
+  },
+  itinerary_txt: {
+    kind: 'itinerary_txt',
+    fileName: '旅伴圈_文字行程匯入範本.txt',
+    mimeType: 'text/plain;charset=utf-8;',
+    label: 'Word/文字行程範本',
+    content: `\ufeff${[
+      '2027 西班牙巴塞隆納 5日參考行程',
+      '出發日期：2027/05/09',
+      '',
+      '■ 參考航班',
+      '第01天：長榮航空 BR75 23:40(桃園)-07:15+1(阿姆斯特丹)',
+      '第02天：荷蘭皇家航空 KL1665 09:30(阿姆斯特丹)-11:45(巴塞隆納)',
+      '第05天：長榮航空 BR76 21:20(阿姆斯特丹)-16:30+1(桃園)',
+      '',
+      '■ 每日行程',
+      '',
+      '第1~2天 台北 → 巴塞隆納 → 聖家堂 (Sagrada Família) → 奎爾公園 (Park Güell)',
+      '抵達巴塞隆納後展開市區巡禮，欣賞高第建築奇蹟，傍晚漫步格拉西亞大道。',
+      '餐食：早餐／機上 午餐／西班牙海鮮飯 晚餐／Tapas 小點',
+      '旅館：Sercotel Hotel Rosellon',
+      '',
+      '第3天 蒙賽拉特山 (Montserrat) → 巴塞隆納哥德區 (Gothic Quarter) → 蘭布拉大道',
+      '上午搭車前往聖山蒙賽拉特修道院，下午返回市區舊城巷弄散步與自由購物。',
+      '餐食：早餐／飯店內 午餐／加泰隆尼亞風味餐 晚餐／敬請自理',
+      '旅館：Sercotel Hotel Rosellon',
+      '',
+      '第4~5天 巴塞隆納 → 機場退稅 → 台北',
+      '上午自由活動，整理行李前往機場辦理退稅並搭機返台。',
+      '餐食：早餐／飯店內 午餐／敬請自理 晚餐／機上',
+      '旅館：溫暖的家',
+      '',
+      '■ 注意事項',
+      '1. 檔案請存成新版 .xlsx、.docx、.pptx、.csv 或文字可複製的 .pdf（單檔 ≤ 20 MB，勿設密碼）。',
+      '2. 景點名稱請寫乾淨地名（國外景點可括號加英文原名），勿加「必去／半日遊／全日觀光」，讓地圖定位更精準。',
+      '3. 同一天多個景點請用「→」分隔（例如：第1天 清水寺 → 二年坂），避免在地名中間夾雜減號 -。',
+      '4. 餐食與住宿請分別以「餐食：」「旅館：」（或「住宿：」）開頭，系統會自動歸檔。',
+      '5. 此「■ 注意事項」區塊以下內容匯入時會自動略過，可放心保留給填寫者參考。',
+    ].join('\n')}`,
+  },
+  spots_csv: {
+    kind: 'spots_csv',
+    fileName: '旅伴圈_靈感口袋名單範本.csv',
+    mimeType: 'text/csv;charset=utf-8;',
+    label: '靈感口袋名單範本',
+    content: `\ufeff${[
+      '景點名稱,地區,分類,地址,網址,備註',
+      '大溪老街,桃園,景點,桃園市大溪區和平路,,必吃老阿伯現滷豆干',
+      '大溪笠復威斯汀度假酒店,桃園,住宿,桃園市大溪區日新路166號,https://www.westintashee.com/,有親子泳池適合長輩小孩',
+      '阿美米干,桃園,美食,桃園市中壢區中山東路二段420號,,忠貞市場人氣排隊名店',
+    ].join('\r\n')}`,
+  },
+};
+
+/**
+ * Returns a downloadable / copyable import template matching TripCircle's parsers.
+ * Unknown kinds fall back to 'itinerary_csv'.
+ */
+export function buildImportTemplate(kind = 'itinerary_csv') {
+  const key = Object.prototype.hasOwnProperty.call(IMPORT_TEMPLATES, kind) ? kind : 'itinerary_csv';
+  return { ...IMPORT_TEMPLATES[key] };
 }

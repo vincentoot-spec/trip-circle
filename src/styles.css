@@ -1563,6 +1563,19 @@ a:hover {
   justify-content: flex-end;
 }
 
+.template-download-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.template-download-row .btn-sm {
+  padding: 5px 10px;
+  font-size: 0.78rem;
+}
+
 @media (min-width: 600px) {
   .stop-row-head {
     flex-wrap: nowrap;

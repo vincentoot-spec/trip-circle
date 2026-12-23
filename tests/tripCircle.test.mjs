@@ -45,10 +45,12 @@ import {
 } from '../src/itineraryImporter.mjs';
 import { deflateRawSync } from 'node:zlib';
 import {
+  buildImportTemplate,
   extractFileForSpotLibrary,
   extractItineraryFromFile,
   parseCsvText,
   parseSpotListRows,
+  parseTabularItineraryRows,
   reconstructPdfPageLines,
 } from '../src/fileImporter.mjs';
 
@@ -1065,4 +1067,71 @@ test('extractFileForSpotLibrary supports free-form Word notes and multi-day tour
   assert.ok(!tourRes.candidateSpots.some((s) => s.title.includes('搭機出發')));
   assert.ok(tourRes.candidateSpots.some((s) => s.title.includes('奎爾公園')));
   assert.ok(tourRes.candidateSpots.some((s) => s.title.includes('聖家堂')));
+});
+
+test('buildImportTemplate round-trips through parsers and Excel fractional times decode cleanly', async () => {
+  const csvTpl = buildImportTemplate('itinerary_csv');
+  assert.ok(csvTpl.content.startsWith('\ufeff'));
+  const csvBuf = Buffer.from(csvTpl.content, 'utf8');
+  const csvAb = csvBuf.buffer.slice(csvBuf.byteOffset, csvBuf.byteOffset + csvBuf.byteLength);
+  const csvRes = await extractItineraryFromFile({
+    name: csvTpl.fileName,
+    size: csvAb.byteLength,
+    arrayBuffer: async () => csvAb,
+  });
+  assert.equal(csvRes.parsed.ok, true);
+  assert.equal(csvRes.parsed.startDate, '2027-04-05');
+  assert.equal(csvRes.parsed.daysCount, 3);
+  assert.equal(csvRes.parsed.destination, '京都');
+  assert.equal(csvRes.parsed.logistics.length, 1);
+  assert.equal(csvRes.parsed.days[0].stops[0].timeSlot, '14:00');
+  assert.equal(csvRes.parsed.days[0].stops[1].timeSlot, '16:30');
+  assert.ok(!csvRes.parsed.days[2].stops.some((s) => s.title.includes('溫暖的家')));
+
+  const txtTpl = buildImportTemplate('itinerary_txt');
+  assert.ok(txtTpl.content.startsWith('\ufeff'));
+  const txtBuf = Buffer.from(txtTpl.content, 'utf8');
+  const txtAb = txtBuf.buffer.slice(txtBuf.byteOffset, txtBuf.byteOffset + txtBuf.byteLength);
+  const txtRes = await extractItineraryFromFile({
+    name: txtTpl.fileName,
+    size: txtAb.byteLength,
+    arrayBuffer: async () => txtAb,
+  });
+  assert.equal(txtRes.parsed.ok, true);
+  assert.equal(txtRes.parsed.startDate, '2027-05-09');
+  assert.equal(txtRes.parsed.daysCount, 5);
+  assert.equal(txtRes.parsed.destination, '西班牙');
+  assert.equal(txtRes.parsed.summaryStats.flightsCount, 3);
+  assert.equal(txtRes.parsed.summaryStats.hotelsCount, 1);
+  const allDayText = JSON.stringify(txtRes.parsed.days);
+  assert.ok(!allDayText.includes('注意事項'));
+  assert.ok(!allDayText.includes('勿設密碼'));
+
+  const spotsTpl = buildImportTemplate('spots_csv');
+  assert.ok(spotsTpl.content.startsWith('\ufeff'));
+  const spotsBuf = Buffer.from(spotsTpl.content, 'utf8');
+  const spotsAb = spotsBuf.buffer.slice(spotsBuf.byteOffset, spotsBuf.byteOffset + spotsBuf.byteLength);
+  const spotsRes = await extractFileForSpotLibrary({
+    name: spotsTpl.fileName,
+    size: spotsAb.byteLength,
+    arrayBuffer: async () => spotsAb,
+  });
+  assert.equal(spotsRes.itinerary.ok, false);
+  assert.equal(spotsRes.candidateSpots.length, 3);
+  assert.equal(spotsRes.candidateSpots[0].category, 'sight');
+  assert.equal(spotsRes.candidateSpots[1].category, 'stay');
+  assert.equal(spotsRes.candidateSpots[2].category, 'food');
+  assert.equal(spotsRes.candidateSpots[0].destination, '桃園');
+
+  const fallbackTpl = buildImportTemplate('unknown_kind');
+  assert.equal(fallbackTpl.kind, 'itinerary_csv');
+
+  const excelTimeParsed = parseTabularItineraryRows([
+    ['天', '時間', '景點'],
+    ['Day 1', '0.3958333333', '清水寺'],
+    ['', '0.5833333334', '錦市場'],
+  ]);
+  assert.equal(excelTimeParsed.ok, true);
+  assert.equal(excelTimeParsed.days[0].stops[0].timeSlot, '09:30');
+  assert.equal(excelTimeParsed.days[0].stops[1].timeSlot, '14:00');
 });

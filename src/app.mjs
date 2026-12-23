@@ -2,14 +2,14 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261222j';
+} from './securityUtils.mjs?v=20261223a';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261222j';
+} from './tripScheduler.mjs?v=20261223a';
 import {
   callCloudApi,
   createLocalId,
@@ -18,14 +18,14 @@ import {
   loadLocalData,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261222j';
+} from './apiClient.mjs?v=20261223a';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261222j';
+} from './extensions.mjs?v=20261223a';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -34,7 +34,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261222j';
+} from './expenseSplitter.mjs?v=20261223a';
 import {
   addDaysIso,
   buildGeocodeQueries,
@@ -51,21 +51,22 @@ import {
   getDestinationAnchor,
   isGeocodableStop,
   searchPlacesCombined,
-} from './tripTools.mjs?v=20261222j';
+} from './tripTools.mjs?v=20261223a';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261222j';
+} from './smartClassifier.mjs?v=20261223a';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261222j';
+} from './itineraryImporter.mjs?v=20261223a';
 import {
+  buildImportTemplate,
   extractFileForSpotLibrary,
   extractItineraryFromFile,
-} from './fileImporter.mjs?v=20261222j';
+} from './fileImporter.mjs?v=20261223a';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -953,6 +954,11 @@ function renderSpotsView() {
               </div>
             </div>`;
         })() : ''}
+        <div class="template-download-row">
+          <span class="dest-tag">📥 給親友填寫清單：</span>
+          <button type="button" class="btn-ghost btn-sm" data-download-template="spots_csv">📍 下載靈感名單範本 (.csv)</button>
+          <button type="button" class="btn-ghost btn-sm" data-download-template="itinerary_csv">📊 下載行程表範本 (.csv)</button>
+        </div>
         <p class="dest-tag" style="margin:6px 0 0">支援網址、LINE 訊息與 PDF／Word／PPT／Excel／CSV（裝置端免費解析，不上傳雲端）。</p>
       </section>` : ''}
 
@@ -1084,6 +1090,12 @@ function renderPlannerView() {
               </div>
               <div class="dest-tag">${ti.fileName ? `目前檔案：${escapeHtml(ti.fileName)}` : '上限 20 MB · Excel／CSV 支援「天｜時間｜景點｜地址｜餐食｜住宿」表格或文字行程'}</div>
             </label>
+            <div class="template-download-row">
+              <span class="dest-tag">📥 要請親友或旅行社填寫？</span>
+              <button type="button" class="btn-ghost btn-sm" data-download-template="itinerary_csv">📊 下載 Excel/CSV 範本</button>
+              <button type="button" class="btn-ghost btn-sm" data-download-template="itinerary_txt">📝 下載文字範本</button>
+              <button type="button" class="btn-ghost btn-sm" data-copy-template="itinerary_txt">📋 複製文字範本（貼 LINE）</button>
+            </div>
           </div>
           <div class="import-divider">或貼上旅行社網址自動抓取</div>
           ${urlSpots.length > 0 ? `
@@ -2032,6 +2044,58 @@ function bindEvents() {
     state.route = { kind: 'home' };
     state.view = 'spots';
     render();
+  });
+
+  document.querySelectorAll('[data-download-template]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tpl = buildImportTemplate(btn.dataset.downloadTemplate);
+      const blob = new Blob([tpl.content], { type: tpl.mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = tpl.fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showBanner('ok', `📥 已下載「${tpl.fileName}」，可直接傳給親友填寫後再拖進來匯入！`);
+    });
+  });
+
+  document.querySelectorAll('[data-copy-template]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const tpl = buildImportTemplate(btn.dataset.copyTemplate);
+      const plainText = tpl.content.replace(/^\ufeff/, '');
+      let copied = false;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(plainText);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied) {
+        const ta = document.createElement('textarea');
+        ta.value = plainText;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          copied = document.execCommand('copy');
+        } catch {
+          copied = false;
+        }
+        document.body.removeChild(ta);
+      }
+      if (copied) {
+        showBanner('ok', '📋 已複製文字行程範本！可直接貼到 LINE 傳給親友或旅行社填寫。');
+      } else {
+        showBanner('error', '複製失敗，請改點「下載文字範本」取得檔案。');
+      }
+    });
   });
 
   document.querySelectorAll('[data-view]').forEach((el) => {
