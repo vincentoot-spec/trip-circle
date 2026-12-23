@@ -594,28 +594,62 @@ test('parseAgencyItineraryText rejects text without recognizable day headers', (
   assert.ok(res.error.includes('未偵測到每日行程'));
 });
 
-test('isGeocodableStop skips abstract flight/return stops and allows real places', () => {
+test('isGeocodableStop skips abstract flight/return stops, pure dates, and allows real places', () => {
   assert.equal(isGeocodableStop({ title: '台北 ✈ 巴塞隆納（搭機出發）' }), false);
   assert.equal(isGeocodableStop({ title: '返抵台灣／平安回家' }), false);
   assert.equal(isGeocodableStop({ title: '豪華客機' }), false);
   assert.equal(isGeocodableStop({ title: '自由活動' }), false);
+  assert.equal(isGeocodableStop({ title: '2027/05/09 (日)' }), false);
+  assert.equal(isGeocodableStop({ title: '09:30' }), false);
   assert.equal(isGeocodableStop({ title: '奎爾公園' }), true);
   assert.equal(isGeocodableStop({ title: "O'Cebreiro" }), true);
   assert.equal(isGeocodableStop({ title: 'Hotel Suiza' }), true);
 });
 
-test('buildGeocodeQueries and findContextPlaceForStop build targeted multi-language queries', () => {
+test('parseAgencyItineraryText skips standalone date lines after Day headers and uses them as fallback startDate', () => {
+  const txt = `
+京都春櫻散步
+Day 1
+2027/05/09 (日)
+台北 ➔ 京都清水寺 ➔ 二年坂
+住宿：京都大倉飯店
+`;
+  const res = parseAgencyItineraryText(txt);
+  assert.equal(res.ok, true);
+  assert.equal(res.startDate, '2027-05-09');
+  assert.ok(!res.days[0].title.includes('2027/05/09'));
+  assert.ok(!res.days[0].stops.some((s) => s.title.includes('2027/05/09')));
+  assert.ok(res.days[0].stops.some((s) => s.title.includes('京都清水寺')));
+});
+
+test('buildGeocodeQueries and findContextPlaceForStop strip travel noise and apply aliases cleanly', () => {
   const montserrat = buildGeocodeQueries(
     { title: '蒙賽拉特山(Montserrat)', destination: '西班牙', category: 'sight' },
   );
   assert.equal(montserrat.countryCode, 'es');
-  assert.equal(montserrat.queries[0], 'Montserrat Spain');
+  assert.equal(montserrat.queries[0], 'Montserrat');
 
   const sagrada = buildGeocodeQueries(
-    { title: '巴塞隆納(聖家堂)', destination: '西班牙', category: 'sight' },
+    { title: '【世界遺產】參觀巴塞隆納(聖家堂)(入內參觀)', destination: '西班牙', category: 'sight' },
   );
   assert.equal(sagrada.countryCode, 'es');
-  assert.equal(sagrada.queries[0], '聖家堂 巴塞隆納 西班牙');
+  assert.equal(sagrada.queries[0], 'Sagrada Família');
+
+  const guell = buildGeocodeQueries(
+    { title: '奎爾公園', destination: '西班牙', category: 'sight' },
+  );
+  assert.equal(guell.queries[0], 'Park Güell');
+
+  const santiago = buildGeocodeQueries(
+    { title: '聖地牙哥全日觀光', destination: '西班牙', category: 'sight' },
+  );
+  assert.equal(santiago.queries[0], 'Santiago de Compostela');
+  assert.ok(!santiago.queries[0].includes('全日觀光'));
+
+  const cebreiro = buildGeocodeQueries(
+    { title: "O'Cebreiro", destination: '西班牙', category: 'experience' },
+  );
+  assert.equal(cebreiro.queries[0], 'O Cebreiro');
 
   const dayStops = [
     { title: 'Palas de Rei', category: 'experience' },
@@ -629,49 +663,107 @@ test('buildGeocodeQueries and findContextPlaceForStop build targeted multi-langu
     { tripDestination: '西班牙', contextPlace: ctx },
   );
   assert.equal(hotel.countryCode, 'es');
-  assert.equal(hotel.queries[0], 'Hotel Suiza Arzua Spain');
+  assert.equal(hotel.queries[0], 'Hotel Suiza Arzua');
 
   const parador = buildGeocodeQueries(
-    { title: 'Parador de Santiago（或同級）', destination: '西班牙', category: 'stay' },
+    { title: 'Parador de Santiago - Hostal dos Reis Catolicos（或同級）', destination: '西班牙', category: 'stay' },
   );
-  assert.ok(!parador.queries[0].includes('或同級'));
+  assert.ok(parador.queries.includes('Parador de Santiago'));
+  assert.ok(parador.queries.includes('Hostal dos Reis Catolicos'));
+  assert.ok(!parador.queries.some((q) => q.includes('或同級')));
 
   const daxi = buildGeocodeQueries(
-    { title: '大溪老街', destination: '桃園', category: 'sight' },
+    { title: '大溪老街散步半日遊', destination: '桃園', category: 'sight' },
   );
   assert.equal(daxi.countryCode, 'tw');
   assert.equal(daxi.queries[0], '大溪老街 桃園');
 });
 
-test('geocodeStopByName falls back across queries, passes countrycodes, and caches hits', async () => {
+test('geocodeStopByName cascades Photon (country filtered) -> Nominatim -> Wikipedia (anchor guarded) -> hotel town fallback', async () => {
   clearGeocodeCacheForTests();
   const seenUrls = [];
   const fakeFetch = async (url) => {
-    seenUrls.push(String(url));
-    if (seenUrls.length === 1) {
+    const u = String(url);
+    seenUrls.push(u);
+    if (u.includes('photon.komoot.io')) {
+      if (u.includes('Montserrat')) {
+        return {
+          ok: true,
+          json: async () => ({
+            features: [
+              // Wrong country (CL) should be filtered out
+              { geometry: { coordinates: [-70.6, -33.4] }, properties: { name: 'Wrong Montserrat', countrycode: 'CL', country: 'Chile' } },
+              { geometry: { coordinates: [1.8376, 41.5934] }, properties: { name: 'Montserrat', countrycode: 'ES', state: 'Catalonia', country: 'Spain' } },
+            ],
+          }),
+        };
+      }
+      if (u.includes('Arzua') && !u.includes('TinyCasa')) {
+        return {
+          ok: true,
+          json: async () => ({
+            features: [
+              { geometry: { coordinates: [-8.1636, 42.9269] }, properties: { name: 'Arzúa', countrycode: 'ES', state: 'Galicia', country: 'Spain' } },
+            ],
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ features: [] }) };
+    }
+    if (u.includes('nominatim.openstreetmap.org')) {
       return { ok: true, json: async () => [] };
     }
-    return {
-      ok: true,
-      json: async () => [
-        { name: 'Montserrat', display_name: 'Montserrat, Barcelona, Spain', lat: '41.5934', lon: '1.8376' },
-      ],
-    };
+    if (u.includes('wikipedia.org')) {
+      if (u.includes('Santiago') || u.includes('%E8%81%96%E5%9C%B0%E7%89%99%E5%93%A5')) {
+        return {
+          ok: true,
+          json: async () => ({
+            query: {
+              pages: {
+                1: { index: 1, title: 'Santiago de Chile', description: 'Chile', coordinates: [{ lat: -33.45, lon: -70.66 }] },
+                2: { index: 2, title: 'Santiago de Compostela', description: 'Spain', coordinates: [{ lat: 42.88, lon: -8.54 }] },
+              },
+            },
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ query: { pages: {} } }) };
+    }
+    return { ok: false, status: 500, json: async () => ({}) };
   };
 
+  // 1) Photon fuzzy hit with ES country filter (rejects CL) + cache hit
   const stop = { title: '蒙賽拉特山(Montserrat)', destination: '西班牙', category: 'sight' };
-  const first = await geocodeStopByName(stop, { minDelayMs: 0, fetchImpl: fakeFetch });
+  const first = await geocodeStopByName(stop, { minDelayMs: 0, nominatimDelayMs: 0, fetchImpl: fakeFetch });
   assert.equal(first.ok, true);
+  assert.equal(first.engine, 'photon');
   assert.equal(first.lat, 41.5934);
   assert.equal(first.lng, 1.8376);
-  assert.equal(seenUrls.length, 2);
-  assert.ok(seenUrls[0].includes('countrycodes=es'));
-  assert.equal(first.fromCache, false);
-
-  const second = await geocodeStopByName(stop, { minDelayMs: 0, fetchImpl: fakeFetch });
+  const countAfterFirst = seenUrls.length;
+  const second = await geocodeStopByName(stop, { minDelayMs: 0, nominatimDelayMs: 0, fetchImpl: fakeFetch });
   assert.equal(second.ok, true);
   assert.equal(second.fromCache, true);
-  assert.equal(seenUrls.length, 2);
+  assert.equal(seenUrls.length, countAfterFirst);
+
+  // 2) Wikipedia fallback rejects far-away Chile hit and keeps Spain hit
+  const wikiRes = await geocodeStopByName(
+    { title: '聖地牙哥全日觀光', destination: '西班牙', category: 'sight' },
+    { minDelayMs: 0, nominatimDelayMs: 0, fetchImpl: fakeFetch },
+  );
+  assert.equal(wikiRes.ok, true);
+  assert.equal(wikiRes.engine, 'wikipedia');
+  assert.equal(wikiRes.lat, 42.88);
+  assert.equal(wikiRes.lng, -8.54);
+
+  // 3) Rural hotel falls back to same-day town Arzua
+  const hotelRes = await geocodeStopByName(
+    { title: 'TinyCasaRural', destination: '西班牙', category: 'stay' },
+    { contextPlace: 'Arzua', minDelayMs: 0, nominatimDelayMs: 0, fetchImpl: fakeFetch },
+  );
+  assert.equal(hotelRes.ok, true);
+  assert.equal(hotelRes.lat, 42.9269);
+  assert.ok(hotelRes.address.includes('依所在城鎮定位'));
+
   clearGeocodeCacheForTests();
 });
 

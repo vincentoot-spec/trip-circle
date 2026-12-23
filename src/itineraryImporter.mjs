@@ -300,8 +300,29 @@ function extractDayDetails(bodyLines) {
   };
 }
 
+const PURE_DATE_LINE_RE =
+  /^(?:20\d{2}\s*[/.\-年]\s*)?\d{1,2}\s*[/.\-月]\s*\d{1,2}\s*日?(?:\s*[（(][一二三四五六日天週周MonTueWedThuFriSatSun\s]+[）)])?\s*$/i;
+const LEADING_DATE_RE =
+  /^(?:20\d{2}\s*[/.\-年]\s*)?\d{1,2}\s*[/.\-月]\s*\d{1,2}\s*日?(?:\s*[（(][一二三四五六日天週周MonTueWedThuFriSatSun\s]+[）)])?\s*[:：\-–—•]?\s*/i;
+
+function isPureDateLine(line) {
+  return PURE_DATE_LINE_RE.test(String(line || '').trim());
+}
+
+function parseDateTokenToIso(line) {
+  const m = String(line || '').match(/(20\d{2})\s*[/.\-年]\s*(\d{1,2})\s*[/.\-月]\s*(\d{1,2})\s*日?/);
+  if (!m) return '';
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return '';
+  return `${m[1]}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
 function splitRouteHeadline(headline) {
-  const cleanHeadline = String(headline || '').replace(/\s+/g, ' ').trim();
+  const cleanHeadline = String(headline || '')
+    .replace(/\s+/g, ' ')
+    .replace(LEADING_DATE_RE, '')
+    .trim();
   if (!cleanHeadline) {
     return { segments: [], distanceHint: '' };
   }
@@ -528,6 +549,10 @@ export function parseAgencyItineraryText(rawInput, options = {}) {
     }
 
     if (currentBlock) {
+      if (awaitingHeadline && isPureDateLine(line)) {
+        if (!currentBlock.dateIso) currentBlock.dateIso = parseDateTokenToIso(line);
+        continue;
+      }
       if (awaitingHeadline && !isMealOrHotelLine(line)) {
         currentBlock.headline = line;
         awaitingHeadline = false;
@@ -553,7 +578,7 @@ export function parseAgencyItineraryText(rawInput, options = {}) {
     };
   }
 
-  const startDate = extractDepartureDate(lines, firstDayLineIdx);
+  const startDate = extractDepartureDate(lines, firstDayLineIdx) || dayBlocks[0]?.dateIso || '';
   const rawTitle = cleanAgencyTitle(options.fallbackTitle || '') || inferTitleFromLines(lines);
   const destinationSource = [
     rawTitle,
