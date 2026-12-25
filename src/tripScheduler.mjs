@@ -230,7 +230,7 @@ function spotToStopItem(spot, idx) {
     timeSlot: '09:30',
     durationMins: spot.category === 'food' ? 75 : spot.category === 'stay' ? 60 : 90,
     transportNote: '',
-    notes: spot.notes || spot.summary || '',
+    notes: String(spot.notes || spot.summary || '').replace(/^【踩點:[^】]+】\s*/, '').trim(),
     address: spot.address || '',
     placeId: spot.placeId || '',
     sourceUrl: spot.sourceUrl || '',

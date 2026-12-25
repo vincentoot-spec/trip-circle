@@ -33,6 +33,12 @@ export const TRIP_EXTENSIONS = [
   { id: 'checklist', label: '✅ 行前清單', desc: '打包用品與親友分工', status: 'active' },
   { id: 'logistics', label: '✈️ 航班住宿', desc: '機票、飯店與訂位代號', status: 'active' },
   {
+    id: 'poll',
+    label: '🗳️ 喬日期',
+    desc: '候選日期投票與最高共識一鍵定案',
+    status: 'active',
+  },
+  {
     id: 'expenses',
     label: '💰 親友分帳',
     desc: '多幣別記帳、免費即時匯率換算與最簡結清轉帳建議',
@@ -41,7 +47,7 @@ export const TRIP_EXTENSIONS = [
   {
     id: 'memories',
     label: '📸 旅途回憶',
-    desc: '參考 AdventureLog 設計，預留回程照片日記、打卡標記與年度旅行足跡擴充插槽。',
-    status: 'coming_soon',
+    desc: '共享相簿連結、每日 MVP 與金句、紀念長圖海報與遺珠回流',
+    status: 'active',
   },
 ];

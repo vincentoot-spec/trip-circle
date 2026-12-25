@@ -53,6 +53,28 @@ import {
   parseTabularItineraryRows,
   reconstructPdfPageLines,
 } from '../src/fileImporter.mjs';
+import {
+  addSpotDirectlyToBackup,
+  appendStopToTripDay,
+  applySpotVisitMeta,
+  buildDriverCardSpec,
+  buildLineShareText,
+  buildRolloverUpdatesFromBackups,
+  castPollVote,
+  computeCirclePassport,
+  computeLiveTripFocus,
+  drawWeekendGacha,
+  matchesSpotVisitFilter,
+  packTripForSave,
+  parseSpotVisitMeta,
+  promoteBackupToDay,
+  rerollGachaSlot,
+  stashStopToBackup,
+  swapBackupWithDayStop,
+  tallyDatePoll,
+  unpackTripFromSave,
+  upsertPollOption,
+} from '../src/retentionTools.mjs';
 
 test('Formula injection defense neutralizes dangerous spreadsheet prefixes', () => {
   assert.equal(sanitizeSheetCell('=IMPORTXML("https://evil.example","//a")'), "'=IMPORTXML(\"https://evil.example\",\"//a\")");
@@ -1134,4 +1156,226 @@ test('buildImportTemplate round-trips through parsers and Excel fractional times
   assert.equal(excelTimeParsed.ok, true);
   assert.equal(excelTimeParsed.days[0].stops[0].timeSlot, '09:30');
   assert.equal(excelTimeParsed.days[0].stops[1].timeSlot, '14:00');
+});
+
+test('parseSpotVisitMeta, applySpotVisitMeta, and matchesSpotVisitFilter round-trip cleanly', () => {
+  const stamped = applySpotVisitMeta('平日下午免排隊，必吃豆干', {
+    verdict: 'revisit',
+    rating: 5,
+    visitedDate: '2026-12-25',
+  });
+  assert.ok(stamped.startsWith('【踩點:必二訪|5★|2026-12-25】'));
+  const parsed = parseSpotVisitMeta(stamped);
+  assert.equal(parsed.verdict, 'revisit');
+  assert.equal(parsed.visited, true);
+  assert.equal(parsed.rating, 5);
+  assert.equal(parsed.visitedDate, '2026-12-25');
+  assert.equal(parsed.cleanNotes, '平日下午免排隊，必吃豆干');
+
+  assert.equal(matchesSpotVisitFilter({ notes: stamped }, 'revisit'), true);
+  assert.equal(matchesSpotVisitFilter({ notes: stamped }, 'visited'), true);
+  assert.equal(matchesSpotVisitFilter({ notes: stamped }, 'unvisited'), false);
+
+  const priority = applySpotVisitMeta('備案轉回', { verdict: 'priority' });
+  assert.equal(priority, '【踩點:下次優先】\n備案轉回');
+  assert.equal(matchesSpotVisitFilter({ notes: priority }, 'priority'), true);
+  assert.equal(matchesSpotVisitFilter({ notes: priority }, 'unvisited'), true);
+
+  const cleared = applySpotVisitMeta(stamped, { verdict: 'unvisited' });
+  assert.equal(cleared, '平日下午免排隊，必吃豆干');
+});
+
+test('packTripForSave and unpackTripFromSave persist extras without polluting normal checklist', () => {
+  const original = {
+    id: 'trp-1',
+    title: '京都賞櫻',
+    checklist: [{ id: 'c1', title: '護照', category: 'documents', assignee: '每人', done: false }],
+    backupStops: [{ id: 'b1', title: '錦市場', reason: 'rain' }],
+    datePoll: { options: [{ id: 'o1', startDate: '2027-04-03', endDate: '2027-04-07', label: '連假', votes: { 小明: 'yes' } }] },
+    memories: {
+      sharedAlbumUrl: 'https://photos.app.goo.gl/example123',
+      summaryNote: '超難忘的一趟旅行',
+      dayHighlights: { 1: { mvp: '清水寺', quote: '櫻花開爆！' } },
+    },
+  };
+
+  const packed = packTripForSave(original);
+  assert.equal(packed.checklist.length, 2);
+  assert.equal(original.checklist.length, 1);
+  assert.equal('backupStops' in packed, false);
+  assert.equal('datePoll' in packed, false);
+  assert.equal('memories' in packed, false);
+
+  const roundTripped = unpackTripFromSave(JSON.parse(JSON.stringify(packed)));
+  assert.equal(roundTripped.checklist.length, 1);
+  assert.equal(roundTripped.checklist[0].title, '護照');
+  assert.equal(roundTripped.backupStops.length, 1);
+  assert.equal(roundTripped.backupStops[0].title, '錦市場');
+  assert.equal(roundTripped.datePoll.options.length, 1);
+  assert.equal(roundTripped.memories.summaryNote, '超難忘的一趟旅行');
+  assert.equal(roundTripped.memories.dayHighlights['1'].mvp, '清水寺');
+});
+
+test('appendStopToTripDay, stashStopToBackup, promoteBackupToDay, and swapBackupWithDayStop preserve stay ordering and timeSlot', () => {
+  const trip = {
+    destination: '京都',
+    days: [
+      {
+        dayNumber: 1,
+        stops: [
+          { id: 's1', title: '清水寺', category: 'sight', timeSlot: '09:30', notes: '' },
+          { id: 's2', title: '京都飯店', category: 'stay', timeSlot: '19:30', notes: '' },
+        ],
+      },
+    ],
+    backupStops: [],
+  };
+
+  const added = appendStopToTripDay(trip, 0, {
+    id: 'sp-9',
+    circleId: 'cir-1',
+    title: '祇園湯豆腐',
+    category: 'food',
+    notes: '【踩點:必二訪|5★】要預約',
+  });
+  assert.equal(trip.days[0].stops[1].id, added.id);
+  assert.equal(trip.days[0].stops[1].notes, '要預約');
+  assert.equal(trip.days[0].stops[2].category, 'stay');
+
+  const stashed = stashStopToBackup(trip, 0, 1, 'crowd');
+  assert.equal(stashed.reason, 'crowd');
+  assert.equal(trip.backupStops.length, 1);
+  assert.equal(trip.days[0].stops.length, 2);
+
+  addSpotDirectlyToBackup(trip, { title: '京都博物館', category: 'sight' }, 'rain');
+  assert.equal(trip.backupStops.length, 2);
+
+  const museumBackupId = trip.backupStops[1].id;
+  const swapped = swapBackupWithDayStop(trip, museumBackupId, 0, 0);
+  assert.equal(swapped.placed.title, '京都博物館');
+  assert.equal(swapped.placed.timeSlot, '09:30');
+  assert.equal(trip.days[0].stops[0].title, '京都博物館');
+  assert.ok(trip.backupStops.some((b) => b.title === '清水寺'));
+
+  const tofuBackupId = trip.backupStops.find((b) => b.title === '祇園湯豆腐').id;
+  const promoted = promoteBackupToDay(trip, tofuBackupId, 0);
+  assert.equal(promoted.title, '祇園湯豆腐');
+  assert.equal(trip.days[0].stops[trip.days[0].stops.length - 1].category, 'stay');
+});
+
+test('drawWeekendGacha and rerollGachaSlot exclude avoid spots and pick varied categories', () => {
+  const spots = [
+    { id: '1', title: '大溪老街', destination: '桃園', category: 'sight', voteCount: 5, notes: '', hasCoords: true, lat: 24.88, lng: 121.28 },
+    { id: '2', title: '阿美米干', destination: '桃園', category: 'food', voteCount: 4, notes: '', hasCoords: true, lat: 24.92, lng: 121.25 },
+    { id: '3', title: '踩雷牛肉麵', destination: '桃園', category: 'food', voteCount: 9, notes: '【踩點:避雷|1★】太鹹', hasCoords: true, lat: 24.90, lng: 121.26 },
+    { id: '4', title: '中壢夜市小吃', destination: '桃園', category: 'food', voteCount: 3, notes: '【踩點:下次優先】', hasCoords: true, lat: 24.95, lng: 121.22 },
+  ];
+  const picks = drawWeekendGacha(spots, { destination: '桃園', mode: 'half_day', rng: () => 0.1 });
+  assert.equal(picks.length, 2);
+  assert.ok(!picks.some((p) => p.spot.id === '3'));
+  assert.equal(picks[0].spot.category, 'sight');
+  assert.equal(picks[1].spot.category, 'food');
+
+  const rerolled = rerollGachaSlot(spots, picks, 1, { destination: '桃園', rng: () => 0.9 });
+  assert.notEqual(rerolled[1].spot.id, picks[1].spot.id);
+  assert.ok(rerolled[1].spot.id !== '3');
+});
+
+test('upsertPollOption, castPollVote, and tallyDatePoll rank consensus option first', () => {
+  const trip = { title: '花蓮行', datePoll: { options: [] } };
+  const o1 = upsertPollOption(trip, { startDate: '2027-05-01', endDate: '2027-05-03', label: '勞動節' });
+  const o2 = upsertPollOption(trip, { startDate: '2027-05-08', endDate: '2027-05-10', label: '母親節' });
+
+  castPollVote(trip, o1.id, '爸爸', 'no');
+  castPollVote(trip, o2.id, '爸爸', 'yes');
+  castPollVote(trip, o2.id, '媽媽', 'yes');
+  castPollVote(trip, o1.id, '媽媽', 'maybe');
+
+  const tally = tallyDatePoll(trip.datePoll);
+  assert.equal(tally.winnerId, o2.id);
+  assert.equal(tally.totalVoters, 2);
+  assert.equal(tally.options[0].daysSpan, 3);
+  assert.equal(tally.options[0].yes.length, 2);
+
+  // Toggling same choice removes vote
+  castPollVote(trip, o2.id, '媽媽', 'yes');
+  const afterToggle = tallyDatePoll(trip.datePoll);
+  assert.equal(afterToggle.options[0].yes.length, 1);
+});
+
+test('buildDriverCardSpec detects languages and buildLineShareText formats clean LINE digests', () => {
+  const jp = buildDriverCardSpec({ title: '清水寺', address: '京都市東山區清水1-294', hasCoords: true, lat: 34.9949, lng: 135.785 }, '京都');
+  assert.equal(jp.lang, 'ja-JP');
+  assert.ok(jp.greeting.includes('運転手さん'));
+  assert.ok(jp.coordsText.includes('34.99490'));
+
+  const es = buildDriverCardSpec({ title: 'Sagrada Família', address: 'Barcelona' }, '西班牙');
+  assert.equal(es.lang, 'es-ES');
+  assert.ok(es.greeting.includes('Por favor'));
+
+  const tw = buildDriverCardSpec({ title: '大溪老街', address: '桃園市大溪區和平路' }, '桃園');
+  assert.equal(tw.lang, 'zh-TW');
+
+  const kr = buildDriverCardSpec({ title: '경복궁', address: 'Seoul' }, '韓國');
+  assert.equal(kr.lang, 'ko-KR');
+
+  const lineTop = buildLineShareText('spots_top', {
+    circleName: '家庭旅遊圈',
+    spots: [{ title: '清水寺', destination: '京都', voteCount: 4, notes: '【踩點:必二訪|5★】' }],
+    appUrl: 'https://example.com',
+  });
+  assert.ok(lineTop.includes('家庭旅遊圈'));
+  assert.ok(lineTop.includes('清水寺'));
+  assert.ok(lineTop.includes('必二訪'));
+});
+
+test('computeLiveTripFocus, computeCirclePassport, and buildRolloverUpdatesFromBackups work accurately', () => {
+  const trip = {
+    title: '京都3日',
+    destination: '京都',
+    startDate: '2026-12-24',
+    daysCount: 3,
+    days: [
+      { dayNumber: 1, stops: [{ id: 'a', title: '嵐山', timeSlot: '10:00', hasCoords: true, lat: 35.01, lng: 135.67 }] },
+      {
+        dayNumber: 2,
+        stops: [
+          { id: 'b', title: '清水寺', timeSlot: '09:00', hasCoords: true, lat: 34.9949, lng: 135.785 },
+          { id: 'c', title: '伏見稻荷', timeSlot: '15:00', hasCoords: true, lat: 34.9671, lng: 135.7727 },
+        ],
+      },
+      { dayNumber: 3, stops: [] },
+    ],
+    backupStops: [
+      { id: 'bak1', spotId: 'sp-unvisited', title: '錦市場', category: 'food' },
+      { id: 'bak2', spotId: '', title: '宇治平等院', category: 'sight', destination: '京都' },
+    ],
+  };
+
+  const live = computeLiveTripFocus(trip, new Date(2026, 11, 25, 11, 30));
+  assert.equal(live.isLiveToday, true);
+  assert.equal(live.dayIdx, 1);
+  assert.equal(live.nextStop.title, '伏見稻荷');
+
+  const upcoming = computeLiveTripFocus(trip, new Date(2026, 11, 20, 9, 0));
+  assert.equal(upcoming.isUpcoming, true);
+  assert.equal(upcoming.daysUntilStart, 4);
+
+  const circleSpots = [
+    { id: 'sp-visited', title: '清水寺', destination: '京都', notes: '【踩點:必二訪|5★】' },
+    { id: 'sp-unvisited', title: '錦市場', destination: '京都', notes: '' },
+  ];
+  const passport = computeCirclePassport({ name: '家庭圈', emoji: '🏠' }, circleSpots, [trip]);
+  assert.equal(passport.visitedCount, 1);
+  assert.equal(passport.unvisitedCount, 1);
+  assert.equal(passport.revisitSpots.length, 1);
+  assert.equal(passport.totalTripDays, 3);
+  assert.ok(passport.totalRouteKm > 0);
+
+  const rollover = buildRolloverUpdatesFromBackups(trip, circleSpots);
+  assert.equal(rollover.toUpdate.length, 1);
+  assert.ok(rollover.toUpdate[0].nextNotes.includes('【踩點:下次優先】'));
+  assert.equal(rollover.toCreate.length, 1);
+  assert.equal(rollover.toCreate[0].title, '宇治平等院');
+  assert.ok(rollover.toCreate[0].notes.includes('【踩點:下次優先】'));
 });

@@ -5,8 +5,11 @@
  *    using Content-Type: text/plain;charset=utf-8 to avoid CORS preflight failures.
  */
 
+import { packTripForSave, unpackTripFromSave } from './retentionTools.mjs';
+
 const CONFIG_KEY = 'tripcircle_cloud_config_v2';
 const LOCAL_DATA_KEY = 'tripcircle_local_data_v2';
+const GUIDE_CACHE_PREFIX = 'tripcircle_guide_cache_v1_';
 
 function makeId(prefix) {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
@@ -151,17 +154,25 @@ export function saveConfig(cfg) {
   localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
 }
 
+function hydrateDataTrips(data) {
+  if (!data || typeof data !== 'object') return data;
+  if (Array.isArray(data.trips)) {
+    return { ...data, trips: data.trips.map((tr) => unpackTripFromSave(tr)) };
+  }
+  return data;
+}
+
 export function loadLocalData() {
   try {
     const raw = localStorage.getItem(LOCAL_DATA_KEY);
     if (!raw) {
-      const def = getDefaultLocalData();
+      const def = hydrateDataTrips(getDefaultLocalData());
       localStorage.setItem(LOCAL_DATA_KEY, JSON.stringify(def));
       return def;
     }
-    return JSON.parse(raw);
+    return hydrateDataTrips(JSON.parse(raw));
   } catch {
-    return getDefaultLocalData();
+    return hydrateDataTrips(getDefaultLocalData());
   }
 }
 
@@ -169,11 +180,39 @@ export function saveLocalData(data) {
   localStorage.setItem(LOCAL_DATA_KEY, JSON.stringify(data));
 }
 
+export function saveCachedPublicGuide(tripId, guide) {
+  if (!tripId || !guide) return;
+  try {
+    localStorage.setItem(
+      `${GUIDE_CACHE_PREFIX}${tripId}`,
+      JSON.stringify({ savedAt: new Date().toISOString(), guide }),
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadCachedPublicGuide(tripId) {
+  if (!tripId) return null;
+  try {
+    const raw = localStorage.getItem(`${GUIDE_CACHE_PREFIX}${tripId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.guide || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function callCloudApi(cfg, action, body = {}) {
   const url = String(cfg.scriptUrl || '').trim();
   if (!url || !/^https:\/\/script\.google\.com\//i.test(url)) {
     throw new Error('請填入正確的 Google Apps Script 網頁應用程式網址（https://script.google.com/.../exec）。');
   }
+  const outgoingBody = action === 'saveTrip' && body?.trip
+    ? { ...body, trip: packTripForSave(body.trip) }
+    : body;
+
   const resp = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -183,7 +222,7 @@ export async function callCloudApi(cfg, action, body = {}) {
       idToken: cfg.idToken || '',
       displayName: cfg.displayName || '旅伴',
       memberId: cfg.memberId || 'member',
-      ...body,
+      ...outgoingBody,
     }),
   });
   const data = await resp.json().catch(() => null);
@@ -192,6 +231,9 @@ export async function callCloudApi(cfg, action, body = {}) {
   }
   if (!data.ok) {
     throw new Error(data.error || '雲端試算表操作失敗。');
+  }
+  if (action === 'bootstrap' && data.data) {
+    data.data = hydrateDataTrips(data.data);
   }
   return data;
 }

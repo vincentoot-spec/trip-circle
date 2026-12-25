@@ -6,5 +6,22 @@
   "display": "standalone",
   "background_color": "#FAF7F2",
   "theme_color": "#0E5A5A",
-  "lang": "zh-Hant"
+  "lang": "zh-Hant",
+  "icons": [
+    {
+      "src": "./src/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "share_target": {
+    "action": "./",
+    "method": "GET",
+    "params": {
+      "title": "share_title",
+      "text": "share_text",
+      "url": "share_url"
+    }
+  }
 }

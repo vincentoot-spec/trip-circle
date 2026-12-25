@@ -2,30 +2,32 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261223a';
+} from './securityUtils.mjs?v=20261225a';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261223a';
+} from './tripScheduler.mjs?v=20261225a';
 import {
   callCloudApi,
   createLocalId,
   fetchPublicGuideFromCloud,
+  loadCachedPublicGuide,
   loadConfig,
   loadLocalData,
+  saveCachedPublicGuide,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261223a';
+} from './apiClient.mjs?v=20261225a';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261223a';
+} from './extensions.mjs?v=20261225a';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -34,7 +36,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261223a';
+} from './expenseSplitter.mjs?v=20261225a';
 import {
   addDaysIso,
   buildGeocodeQueries,
@@ -51,22 +53,48 @@ import {
   getDestinationAnchor,
   isGeocodableStop,
   searchPlacesCombined,
-} from './tripTools.mjs?v=20261223a';
+} from './tripTools.mjs?v=20261225a';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261223a';
+} from './smartClassifier.mjs?v=20261225a';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261223a';
+} from './itineraryImporter.mjs?v=20261225a';
 import {
   buildImportTemplate,
   extractFileForSpotLibrary,
   extractItineraryFromFile,
-} from './fileImporter.mjs?v=20261223a';
+} from './fileImporter.mjs?v=20261225a';
+import {
+  BACKUP_REASONS,
+  VERDICT_META,
+  addSpotDirectlyToBackup,
+  appendStopToTripDay,
+  applySpotVisitMeta,
+  buildDriverCardSpec,
+  buildLineShareText,
+  buildRolloverUpdatesFromBackups,
+  castPollVote,
+  computeCirclePassport,
+  computeLiveTripFocus,
+  drawWeekendGacha,
+  matchesSpotVisitFilter,
+  parseSpotVisitMeta,
+  promoteBackupToDay,
+  removePollOption,
+  rerollGachaSlot,
+  stashStopToBackup,
+  swapBackupWithDayStop,
+  tallyDatePoll,
+  upsertPollOption,
+} from './retentionTools.mjs?v=20261225a';
+import {
+  downloadTripMemoryPoster,
+} from './memoryCardCanvas.mjs?v=20261225a';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -91,6 +119,8 @@ const state = {
   routeProfile: 'driving',
   filterCat: 'all',
   filterDest: 'all',
+  filterVisit: 'all',
+  isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
   quickSaving: false,
   elderMode: loadElderMode(),
   sortBy: 'votes',
@@ -98,6 +128,13 @@ const state = {
   modal: null,
   selectedSpotIds: [],
   creatingTrip: false,
+  pendingSharedText: '',
+  liveAutoFocusedTrips: new Set(),
+  gacha: {
+    dest: 'all',
+    mode: 'half_day',
+    picks: [],
+  },
   tripDraft: {
     title: '',
     destination: '',
@@ -148,6 +185,7 @@ const state = {
     lat: 0,
     lng: 0,
     mode: 'url',
+    visitMeta: null,
   },
   expenseDraft: {
     currency: 'TWD',
@@ -165,6 +203,7 @@ const state = {
   publicGuide: null,
   guideError: '',
   guideLoading: false,
+  guideOfflineCached: false,
   cloudGoogleClientId: '',
 };
 
@@ -334,12 +373,77 @@ async function syncFromCloud() {
   }
 }
 
+async function copyPlainText(text, okMsg = '已複製到剪貼簿！') {
+  const plain = String(text || '').replace(/^\ufeff/, '');
+  let copied = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(plain);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+  }
+  if (!copied) {
+    const ta = document.createElement('textarea');
+    ta.value = plain;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    document.body.removeChild(ta);
+  }
+  if (copied) {
+    showBanner('ok', okMsg);
+  } else {
+    showBanner('error', '複製失敗，請改手動選取複製。');
+  }
+  return copied;
+}
+
+function consumeIncomingShareParams() {
+  try {
+    const qs = new URLSearchParams(window.location.search || '');
+    const sUrl = (qs.get('share_url') || qs.get('url') || '').trim();
+    const sText = (qs.get('share_text') || qs.get('text') || '').trim();
+    const sTitle = (qs.get('share_title') || qs.get('title') || '').trim();
+    if (!sUrl && !sText && !sTitle) return '';
+    qs.delete('share_url');
+    qs.delete('share_text');
+    qs.delete('share_title');
+    qs.delete('url');
+    qs.delete('text');
+    qs.delete('title');
+    const cleanSearch = qs.toString();
+    window.history.replaceState(
+      null,
+      '',
+      `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`,
+    );
+    return [sTitle, sText, sUrl].filter(Boolean).join('\n');
+  } catch {
+    return '';
+  }
+}
+
 async function initRoute() {
+  const incomingShare = consumeIncomingShareParams();
+  if (incomingShare) {
+    state.pendingSharedText = incomingShare;
+    state.view = 'spots';
+  }
   state.route = parseHashRoute();
   if (state.route.kind === 'guide') {
     state.guideLoading = true;
     state.guideError = '';
     state.publicGuide = null;
+    state.guideOfflineCached = false;
     render();
     try {
       if (state.route.api) {
@@ -348,6 +452,7 @@ async function initRoute() {
           state.route.tripId,
           state.route.token,
         );
+        saveCachedPublicGuide(state.route.tripId, state.publicGuide);
       } else {
         const localTrip = state.data.trips.find((t) => t.id === state.route.tripId);
         if (!localTrip || !localTrip.isPublicGuide) {
@@ -364,9 +469,16 @@ async function initRoute() {
             confirmationCode: localTrip.includeCodesInGuide ? l.confirmationCode : '',
           })),
         };
+        saveCachedPublicGuide(state.route.tripId, state.publicGuide);
       }
     } catch (err) {
-      state.guideError = err instanceof Error ? err.message : '無法讀取手冊。';
+      const cached = loadCachedPublicGuide(state.route.tripId);
+      if (cached) {
+        state.publicGuide = cached;
+        state.guideOfflineCached = true;
+      } else {
+        state.guideError = err instanceof Error ? err.message : '無法讀取手冊。';
+      }
     } finally {
       state.guideLoading = false;
       render();
@@ -389,7 +501,7 @@ async function initRoute() {
     state.modal = { kind: 'help', tab: 'quick' };
     ensureSelections();
     render();
-    if (state.cfg.mode === 'cloud') {
+    if (state.cfg.mode === 'cloud' && state.isOnline) {
       await syncFromCloud();
     }
     return;
@@ -400,8 +512,11 @@ async function initRoute() {
     saveLocalData(state.data);
   }
   ensureSelections();
+  if (state.pendingSharedText) {
+    state.banner = { type: 'ok', text: '📲 已收到外部分享連結！已幫你填入下方收錄框，點「⚡ 一鍵儲存並分類」即可收入靈感庫。' };
+  }
   render();
-  if (state.cfg.mode === 'cloud') {
+  if (state.cfg.mode === 'cloud' && state.isOnline) {
     await syncFromCloud();
   }
 }
@@ -812,22 +927,43 @@ function renderPublicGuideView() {
       </div>`;
   }
   const g = state.publicGuide;
+  const liveFocus = computeLiveTripFocus(g);
+  const offlineNotice = state.guideOfflineCached
+    ? '<div class="banner-ok no-print" style="margin-bottom:14px"><span>📴 目前無網路，已自動開啟手機本機離線快取的手冊（問路卡與地址仍可使用）。</span></div>'
+    : '';
+  const liveCard = liveFocus.isLiveToday
+    ? `<div class="live-focus-banner no-print">
+        <div>
+          <div style="font-size:0.8rem;opacity:0.9">📍 今日即時焦點 · Day ${liveFocus.dayNumber}</div>
+          <p class="live-focus-title">${liveFocus.nextStop ? `下一站：${escapeHtml(liveFocus.nextStop.timeSlot || '')} ${escapeHtml(liveFocus.nextStop.title)}` : '今天自由漫步'}</p>
+        </div>
+        ${liveFocus.nextStop ? `
+          <div class="live-focus-actions">
+            <button type="button" class="btn-secondary btn-sm" data-guide-driver-stop="${liveFocus.dayIdx}:${liveFocus.nextStopIdx}">🚕 問路卡</button>
+            <a class="btn-secondary btn-sm" href="${escapeHtml(buildNavUrl(liveFocus.nextStop))}" target="_blank" rel="noopener noreferrer">導航</a>
+          </div>` : ''}
+      </div>`
+    : '';
+
   const logisticsHtml = (g.logistics || []).length
     ? `<section style="margin-bottom:22px">
         <h2 style="font-size:1.25rem;margin-bottom:10px">航班與住宿備忘</h2>
-        ${g.logistics.map((item) => `
+        ${g.logistics.map((item, idx) => `
           <div class="guide-stop-card">
             <div style="font-weight:700;font-size:1.08rem">${escapeHtml(LOGISTICS_KINDS[item.kind]?.emoji || '📌')} ${escapeHtml(item.title)}</div>
             ${item.dateTimeLabel ? `<div style="color:#0e5a5a;font-weight:600;margin-top:2px">${escapeHtml(item.dateTimeLabel)}</div>` : ''}
             ${item.confirmationCode ? `<div style="margin-top:6px"><span class="code-inline">代號：${escapeHtml(item.confirmationCode)}</span></div>` : ''}
             ${item.notes ? `<p style="margin:6px 0 0;color:#5c635f">${escapeHtml(item.notes)}</p>` : ''}
-            ${item.address ? `<a class="guide-nav-btn" href="${escapeHtml(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(item.address)}`)}" target="_blank" rel="noopener noreferrer">導航至地址</a>` : ''}
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px" class="no-print">
+              <button type="button" class="guide-nav-btn" style="margin-top:0;background:#fff;color:#0e5a5a;border:1.5px solid #0e5a5a" data-guide-driver-log="${idx}">🚕 問路卡</button>
+              ${item.address ? `<a class="guide-nav-btn" style="margin-top:0" href="${escapeHtml(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(item.address)}`)}" target="_blank" rel="noopener noreferrer">導航至地址</a>` : ''}
+            </div>
           </div>
         `).join('')}
       </section>`
     : '';
 
-  const daysHtml = (g.days || []).map((day) => `
+  const daysHtml = (g.days || []).map((day, dIdx) => `
     <section style="margin-bottom:22px">
       <h2 style="font-size:1.25rem;margin-bottom:10px">${escapeHtml(day.title || `Day ${day.dayNumber}`)}</h2>
       ${(day.stops || []).length === 0 ? '<div class="empty-box">當日尚未安排景點。</div>' : day.stops.map((s, idx) => `
@@ -836,7 +972,10 @@ function renderPublicGuideView() {
           <h3 class="guide-stop-title">${escapeHtml(s.title)}</h3>
           ${s.address ? `<p style="margin:0 0 6px;color:#5c635f">${escapeHtml(s.address)}</p>` : ''}
           ${(s.transportNote || s.notes) ? `<p style="margin:0">${escapeHtml(s.transportNote || s.notes)}</p>` : ''}
-          <a class="guide-nav-btn no-print" href="${escapeHtml(buildNavUrl(s))}" target="_blank" rel="noopener noreferrer">開啟地圖導航</a>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px" class="no-print">
+            <button type="button" class="guide-nav-btn" style="margin-top:0;background:#fff;color:#0e5a5a;border:1.5px solid #0e5a5a" data-guide-driver-stop="${dIdx}:${idx}">🚕 問路卡</button>
+            <a class="guide-nav-btn" style="margin-top:0" href="${escapeHtml(buildNavUrl(s))}" target="_blank" rel="noopener noreferrer">開啟地圖導航</a>
+          </div>
         </article>
       `).join('')}
     </section>
@@ -850,6 +989,8 @@ function renderPublicGuideView() {
         <p style="margin:0;opacity:0.95">${escapeHtml(g.destination)} · ${escapeHtml(String(Math.max(Number(g.daysCount) || 1, (g.days || []).length)))} 天行程${g.startDate ? ` · ${escapeHtml(g.startDate)} 出發` : ''}</p>
         <button type="button" class="btn-secondary btn-sm no-print" id="btn-print-guide" style="margin-top:12px">🖨️ 列印／存成 PDF 手冊</button>
       </header>
+      ${offlineNotice}
+      ${liveCard}
       ${logisticsHtml}
       ${daysHtml}
       <p class="no-print" style="text-align:center;margin-top:28px"><a href="#/" class="btn-secondary">開啟完整旅伴圈</a></p>
@@ -874,6 +1015,7 @@ function renderSpotsView() {
     spots = spots.filter((s) => (String(s.destination || '待分類地區').trim() || '待分類地區') === state.filterDest);
   }
   if (state.filterCat !== 'all') spots = spots.filter((s) => s.category === state.filterCat);
+  if (state.filterVisit !== 'all') spots = spots.filter((s) => matchesSpotVisitFilter(s, state.filterVisit));
   if (state.sortBy === 'votes') spots = [...spots].sort((a, b) => (b.voteCount || 0) - (a.voteCount || 0));
   const actorId = getActorId();
 
@@ -900,7 +1042,10 @@ function renderSpotsView() {
             <h2 style="margin:0;font-size:1.12rem">${escapeHtml(activeCircle.emoji)} ${escapeHtml(activeCircle.name)}</h2>
             <p class="dest-tag" style="margin:2px 0 0">${escapeHtml(activeCircle.description || '共同累積未來出遊口袋名單')}</p>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            ${circleSpotsAll.length > 0 ? '<button type="button" class="btn-secondary btn-sm" id="btn-open-gacha">🎲 週末扭蛋</button>' : ''}
+            <button type="button" class="btn-secondary btn-sm" id="btn-open-passport">🌍 足跡護照</button>
+            ${circleSpotsAll.length > 0 ? '<button type="button" class="btn-ghost btn-sm" id="btn-copy-spots-line">💬 LINE 催票榜</button>' : ''}
             <button class="btn-secondary btn-sm" id="btn-edit-circle">✏️ 編輯圈子</button>
             <button class="btn-danger-ghost btn-sm" id="btn-del-circle">🗑 刪除圈子</button>
             ${circleSpotsAll.length > 0 ? `<button class="btn-ghost btn-sm" id="btn-go-planner">${state.filterDest !== 'all' ? `✨ 將「${escapeHtml(state.filterDest)}」排成計畫` : '✨ 排成出遊計畫'}</button>` : ''}
@@ -916,7 +1061,7 @@ function renderSpotsView() {
             id="quick-paste-input"
             rows="2"
             placeholder="直接貼上網址，或整段 LINE 分享訊息（含介紹文字＋網址也行）..."
-          ></textarea>
+          >${escapeHtml(state.pendingSharedText || '')}</textarea>
           <button type="submit" class="btn-primary" id="btn-quick-save" ${state.quickSaving ? 'disabled' : ''}>
             ${state.quickSaving ? '⏳ 自動分析中...' : '⚡ 一鍵儲存並分類'}
           </button>
@@ -982,36 +1127,53 @@ function renderSpotsView() {
       </select>
     </div>
 
+    ${circleSpotsAll.length > 0 ? `
+      <div class="dest-filter-bar" style="margin-top:-6px">
+        <span class="dest-tag" style="font-weight:600">🏷️ 踩點：</span>
+        <button class="filter-pill ${state.filterVisit === 'all' ? 'active' : ''}" data-visit-filter="all">全部狀態</button>
+        <button class="filter-pill ${state.filterVisit === 'unvisited' ? 'active' : ''}" data-visit-filter="unvisited">📌 尚未去過</button>
+        <button class="filter-pill ${state.filterVisit === 'priority' ? 'active' : ''}" data-visit-filter="priority">🔥 下次優先</button>
+        <button class="filter-pill ${state.filterVisit === 'revisit' ? 'active' : ''}" data-visit-filter="revisit">🔄 必二訪</button>
+        <button class="filter-pill ${state.filterVisit === 'visited' ? 'active' : ''}" data-visit-filter="visited">✅ 已踩點</button>
+      </div>` : ''}
+
     ${state.data.circles.length === 0
       ? `<div class="empty-box">
           <div>🎉 已連線至您的 Google 試算表！先建立第一個旅遊圈（例如「家庭旅遊圈」或「好友出遊團」），就能開始收藏靈感並邀請親友投票排行程。</div>
           <button class="btn-primary" id="btn-new-circle-empty" style="margin-top:12px">＋ 建立第一個旅遊圈</button>
         </div>`
       : spots.length === 0
-      ? '<div class="empty-box">目前還沒有符合條件的靈感卡片。點擊「＋ 收藏靈感」貼上文章／Google Maps 網址，或用免金鑰地圖搜尋景點吧！</div>'
+      ? '<div class="empty-box">目前還沒有符合條件的靈感卡片。點擊「＋ 收藏靈感」貼上文章／Google Maps 網址，或調整上方篩選條件吧！</div>'
       : `<div class="spots-grid">${spots.map((s) => {
           const m = CATEGORY_META[s.category] || CATEGORY_META.sight;
           const voted = Array.isArray(s.voterIds) && s.voterIds.includes(actorId);
           const safeSrc = sanitizeHttpUrl(s.sourceUrl);
           const safeImg = sanitizeHttpUrl(s.imageUrl);
           const cCount = state.data.comments.filter((c) => c.spotId === s.id).length;
+          const vm = parseSpotVisitMeta(s.notes || '');
+          const vStyle = VERDICT_META[vm.verdict] || VERDICT_META.unvisited;
+          const showStamp = vm.verdict !== 'unvisited';
           return `
             <article class="spot-card">
               ${safeImg ? `<img class="spot-cover" src="${escapeHtml(safeImg)}" alt="${escapeHtml(s.title)}" loading="lazy" />` : ''}
               <div class="spot-body">
-                <div class="spot-meta-top">
-                  <span class="cat-badge" style="background:${m.bg};color:${m.text}">${m.emoji} ${m.label}</span>
+                <div class="spot-meta-top" style="flex-wrap:wrap;gap:6px">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span class="cat-badge" style="background:${m.bg};color:${m.text}">${m.emoji} ${m.label}</span>
+                    ${showStamp ? `<span class="stamp-badge" style="background:${vStyle.bg};color:${vStyle.text}">${vStyle.emoji} ${vStyle.label}${vm.rating > 0 ? ` ${vm.rating}★` : ''}</span>` : ''}
+                  </div>
                   <span class="dest-tag">${escapeHtml(s.destination)}</span>
                 </div>
                 <h3 class="spot-title">${escapeHtml(s.title)}</h3>
                 ${s.summary ? `<p class="spot-summary">${escapeHtml(s.summary)}</p>` : ''}
-                ${s.notes ? `<p class="spot-notes">${escapeHtml(s.notes)}</p>` : ''}
+                ${vm.cleanNotes ? `<p class="spot-notes">${escapeHtml(vm.cleanNotes)}</p>` : ''}
                 ${s.hasCoords ? `<div class="dest-tag">📍 ${escapeHtml(s.address || `${Number(s.lat).toFixed(4)}, ${Number(s.lng).toFixed(4)}`)}</div>` : ''}
                 <div class="spot-footer">
                   <button class="vote-btn ${voted ? 'voted' : ''}" data-vote="${escapeHtml(s.id)}">
                     ${voted ? '❤️' : '🤍'} 想去 ${Number(s.voteCount) || 0}
                   </button>
                   <div style="display:flex;align-items:center;gap:2px">
+                    <button class="icon-btn" title="踩點集章與評價" data-stamp-spot="${escapeHtml(s.id)}">${vm.visited ? '✅' : '🏷️'}</button>
                     <button class="icon-btn" title="討論留言" data-comments="${escapeHtml(s.id)}">💬<span style="font-size:0.75rem;margin-left:2px">${cCount || ''}</span></button>
                     <button class="icon-btn" title="編輯靈感" data-edit-spot="${escapeHtml(s.id)}">✏️</button>
                     ${safeSrc ? `<a class="icon-btn" title="開啟原網址" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener noreferrer">↗</a>` : ''}
@@ -1207,7 +1369,13 @@ function renderPlannerView() {
   }
 
   const days = activeTrip.days || [];
+  const liveFocus = computeLiveTripFocus(activeTrip);
+  if (liveFocus.isLiveToday && !state.liveAutoFocusedTrips.has(activeTrip.id)) {
+    state.liveAutoFocusedTrips.add(activeTrip.id);
+    state.activeDayIdx = liveFocus.dayIdx;
+  }
   const day = days[Math.min(state.activeDayIdx, Math.max(0, days.length - 1))];
+  const backupStops = Array.isArray(activeTrip.backupStops) ? activeTrip.backupStops : [];
 
   let tabBody = '';
   if (state.activeTripTab === 'itinerary') {
@@ -1224,7 +1392,66 @@ function renderPlannerView() {
           ? `<div class="geo-batch-bar"><span>尚有 ${unlocatedTripStops} 個景點未定位（開啟各天會自動定位當日）</span><button type="button" class="btn-secondary btn-sm" id="btn-geocode-trip">📍 一鍵定位全趟（${unlocatedTripStops}）</button></div>`
           : '');
 
+    const focusBannerHtml = liveFocus.isLiveToday
+      ? `<div class="live-focus-banner no-print">
+          <div>
+            <div style="font-size:0.78rem;opacity:0.9">📍 出遊進行中 · 今日焦點 Day ${liveFocus.dayNumber}（${escapeHtml(liveFocus.todayIso)}）</div>
+            <p class="live-focus-title">${liveFocus.nextStop ? `下一站：${escapeHtml(liveFocus.nextStop.timeSlot || '')} ${escapeHtml(liveFocus.nextStop.title)}` : '今天自由漫步'}</p>
+          </div>
+          <div class="live-focus-actions">
+            ${liveFocus.dayIdx !== state.activeDayIdx ? `<button type="button" class="btn-secondary btn-sm" data-day-tab="${liveFocus.dayIdx}">跳回今日</button>` : ''}
+            ${liveFocus.nextStop ? `<button type="button" class="btn-secondary btn-sm" data-driver-direct="${liveFocus.dayIdx}:${liveFocus.nextStopIdx}">🚕 問路卡</button>` : ''}
+            ${liveFocus.nextStop ? `<a class="btn-secondary btn-sm" href="${escapeHtml(buildNavUrl(liveFocus.nextStop))}" target="_blank" rel="noopener noreferrer">導航</a>` : ''}
+          </div>
+        </div>`
+      : (liveFocus.isUpcoming
+          ? `<div class="live-focus-banner is-upcoming no-print">
+              <div>
+                <div style="font-size:0.78rem;font-weight:600">⏳ 倒數出發 · ${escapeHtml(activeTrip.startDate)}</div>
+                <p class="live-focus-title">距離這趟出發還有 ${liveFocus.daysUntilStart} 天！</p>
+              </div>
+              <button type="button" class="btn-secondary btn-sm" data-trip-tab="checklist">檢查行前清單</button>
+            </div>`
+          : '');
+
+    const backupPoolHtml = `
+      <div class="backup-pool-box no-print">
+        <div class="backup-pool-head">
+          <div>
+            <strong style="color:var(--primary)">☔ 雨天／客滿備案口袋（${backupStops.length}）</strong>
+            <div class="dest-tag" style="margin-top:2px">遇到下雨、公休或排隊太長，按一下就能換入今日行程（自動保留原時段）</div>
+          </div>
+          <button type="button" class="btn-secondary btn-sm" id="btn-open-add-backup">＋ 新增備案</button>
+        </div>
+        ${backupStops.length === 0
+          ? '<p class="dest-tag" style="margin:4px 0 0">目前還沒有備案景點，可在上方任何一站按「☔ 備案」移進來，或點右邊「＋ 新增備案」。</p>'
+          : backupStops.map((bak) => {
+              const reasonLabel = BACKUP_REASONS[bak.reason] || BACKUP_REASONS.spare;
+              const catEmoji = CATEGORY_META[bak.category]?.emoji || '📍';
+              return `
+                <div class="backup-item-card">
+                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+                    <div style="min-width:0">
+                      <span class="meta-tag">${escapeHtml(reasonLabel)}</span>
+                      <strong style="margin-left:4px">${catEmoji} ${escapeHtml(bak.title)}</strong>
+                      ${bak.address ? `<div class="dest-tag" style="margin-top:2px">${escapeHtml(bak.address)}</div>` : ''}
+                    </div>
+                    <button type="button" class="icon-btn" title="移除備案" data-rm-backup="${escapeHtml(bak.id)}">🗑</button>
+                  </div>
+                  <div class="backup-item-actions">
+                    ${day ? `<button type="button" class="btn-secondary btn-sm" data-promote-backup="${escapeHtml(bak.id)}">➕ 插入 Day ${day.dayNumber}</button>` : ''}
+                    ${day && (day.stops || []).length > 0 ? `
+                      <select class="field-select swap-select-compact" data-swap-backup="${escapeHtml(bak.id)}" aria-label="與當日景點對調">
+                        <option value="">🔄 與 Day ${day.dayNumber} 某站對調…</option>
+                        ${day.stops.map((st, tIdx) => `<option value="${tIdx}">${tIdx + 1}. ${escapeHtml(st.timeSlot || '')} ${escapeHtml(String(st.title || '').slice(0, 14))}</option>`).join('')}
+                      </select>` : ''}
+                  </div>
+                </div>`;
+            }).join('')}
+      </div>`;
+
     tabBody = `
+      ${focusBannerHtml}
       <div class="planner-layout">
         <div>
           <div class="day-tab-strip">
@@ -1238,6 +1465,7 @@ function renderPlannerView() {
               </div>
               <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+                  <button type="button" class="btn-secondary btn-sm" id="btn-open-add-day-stop">＋ 補加景點</button>
                   ${(day.stops || []).some((st) => st && !st.hasCoords && isGeocodableStop(st)) ? '<button type="button" class="btn-secondary btn-sm" id="btn-geocode-day">📍 定位當日</button>' : ''}
                   ${(day.stops || []).length >= 2 ? '<button class="btn-ghost btn-sm" id="btn-optimize-day">一鍵順路排序</button>' : ''}
                 </div>
@@ -1245,7 +1473,7 @@ function renderPlannerView() {
               </div>
             </div>
             <div class="timeline-list">
-              ${(day.stops || []).length === 0 ? '<div class="empty-box">這天尚無景點。</div>' : day.stops.map((st, sIdx) => `
+              ${(day.stops || []).length === 0 ? '<div class="empty-box">這天尚無景點，點上方「＋ 補加景點」就能直接從靈感庫挑或手動新增。</div>' : day.stops.map((st, sIdx) => `
                 <div class="stop-row ${st.locked ? 'is-locked' : ''}" draggable="true" data-drag-stop="${sIdx}">
                   <div class="stop-row-head">
                     <span class="drag-handle" title="拖曳調整順序">⋮⋮</span>
@@ -1270,9 +1498,16 @@ function renderPlannerView() {
                     <input class="field-input" style="flex:1;min-width:130px;padding:5px 9px;font-size:0.84rem" placeholder="交通或叮嚀備註..." data-stop-note="${sIdx}" value="${escapeHtml(st.transportNote || '')}" />
                     ${days.length > 1 ? `<select class="field-select" style="width:94px;padding:5px 8px;font-size:0.82rem" data-stop-day="${sIdx}">${days.map((d, dIdx) => `<option value="${dIdx}" ${dIdx === state.activeDayIdx ? 'selected' : ''}>D${d.dayNumber}</option>`).join('')}</select>` : ''}
                   </div>
+                  <div class="stop-extra-actions no-print">
+                    <button type="button" class="chip-action-btn" data-driver-stop="${sIdx}">🚕 問路卡</button>
+                    <button type="button" class="chip-action-btn" data-expense-stop="${sIdx}">💰 記帳</button>
+                    <button type="button" class="chip-action-btn" data-rename-stop="${sIdx}">✏️ 改名稱</button>
+                    <button type="button" class="chip-action-btn" data-stash-stop="${sIdx}">☔ 移至備案</button>
+                  </div>
                 </div>
                 ${sIdx < day.stops.length - 1 ? `<div class="leg-connector" data-leg-slot="${sIdx}"></div>` : ''}`).join('')}
-            </div>` : ''}
+            </div>
+            ${backupPoolHtml}` : ''}
         </div>
         <div class="card-panel">
           <div class="map-toolbar">
@@ -1344,7 +1579,7 @@ function renderPlannerView() {
         </div>
         <div><button type="submit" class="btn-primary">新增備忘</button></div>
       </form>
-      ${logs.length === 0 ? '<div class="empty-box">尚無航班或住宿備忘。</div>' : logs.map((l) => `
+      ${logs.length === 0 ? '<div class="empty-box">尚無航班或住宿備忘。</div>' : logs.map((l, idx) => `
         <div class="guide-stop-card">
           <div style="display:flex;justify-content:space-between;align-items:flex-start">
             <div>
@@ -1354,11 +1589,68 @@ function renderPlannerView() {
             <button class="icon-btn" data-del-log="${escapeHtml(l.id)}">🗑</button>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px">
+            <button type="button" class="btn-secondary btn-sm" data-driver-log="${idx}">🚕 問路卡</button>
             ${l.confirmationCode ? `<button class="btn-ghost btn-sm" data-copy-text="${escapeHtml(l.confirmationCode)}">複製代號：${escapeHtml(l.confirmationCode)}</button>` : ''}
             ${l.address ? `<a class="btn-secondary btn-sm" href="${escapeHtml(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(l.address)}`)}" target="_blank" rel="noopener noreferrer">開啟地圖</a>` : ''}
           </div>
           ${l.notes ? `<p class="dest-tag" style="margin:8px 0 0">${escapeHtml(l.notes)}</p>` : ''}
         </div>`).join('')}`;
+  } else if (state.activeTripTab === 'poll') {
+    const tally = tallyDatePoll(activeTrip.datePoll);
+    const defaultVoter = state.cfg.displayName || '我';
+    tabBody = `
+      <div class="section-bar" style="margin-bottom:10px">
+        <div>
+          <h3 style="margin:0;font-size:1.05rem">🗳️ 出遊喬日期投票（${tally.totalVoters} 人表態）</h3>
+          <p class="dest-tag" style="margin:2px 0 0">不用再怕 LINE 訊息洗版！大家填好方便日期，最高票一鍵定案為出發日。</p>
+        </div>
+        ${tally.options.length > 0 ? '<button type="button" class="btn-ghost btn-sm" id="btn-copy-poll-line">💬 複製投票召集令貼 LINE</button>' : ''}
+      </div>
+      <form id="form-add-poll" class="form-stack" style="margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid var(--border-soft)">
+        <div class="form-grid-2">
+          <div><label class="field-label" for="poll-start">候選出發日 *</label><input class="field-input" id="poll-start" type="date" required /></div>
+          <div><label class="field-label" for="poll-end">回程日（選填）</label><input class="field-input" id="poll-end" type="date" /></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input class="field-input" style="flex:1;min-width:180px" id="poll-label" maxlength="60" placeholder="備註標籤（例如：五一連假、週末兩日）" />
+          <button type="submit" class="btn-primary">＋ 新增候選日期</button>
+        </div>
+      </form>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+        <label class="field-label" for="poll-voter-name" style="margin:0">投票者暱稱：</label>
+        <input class="field-input" style="max-width:180px;padding:6px 10px" id="poll-voter-name" maxlength="30" value="${escapeHtml(defaultVoter)}" placeholder="可代長輩填名" />
+        <span class="dest-tag">（同一支手機也可改名字幫長輩代投）</span>
+      </div>
+      ${tally.options.length === 0
+        ? '<div class="empty-box">目前還沒有候選日期，先新增 2～3 個可能出發日丟進 LINE 群組一起投票吧！</div>'
+        : tally.options.map((opt) => {
+            const isWin = opt.id === tally.winnerId;
+            const rangeText = opt.endDate ? `${opt.startDate} ～ ${opt.endDate}` : opt.startDate;
+            const myVote = opt.votes?.[defaultVoter] || '';
+            return `
+              <div class="poll-option-card ${isWin ? 'is-winner' : ''}">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap">
+                  <div>
+                    <strong style="font-size:1rem">${escapeHtml(rangeText)}</strong>
+                    ${opt.daysSpan ? `<span class="meta-tag" style="margin-left:6px">${opt.daysSpan} 天</span>` : ''}
+                    ${opt.label ? `<span class="meta-tag meta-tag-person" style="margin-left:4px">${escapeHtml(opt.label)}</span>` : ''}
+                    ${isWin ? '<span class="stamp-badge" style="margin-left:6px;background:#e6f4ea;color:#137333">👑 最高共識</span>' : ''}
+                  </div>
+                  <div style="display:flex;gap:6px;align-items:center">
+                    <button type="button" class="btn-secondary btn-sm" data-apply-poll-date="${escapeHtml(opt.id)}">✅ 設為正式出發日</button>
+                    <button type="button" class="icon-btn" title="刪除選項" data-del-poll="${escapeHtml(opt.id)}">🗑</button>
+                  </div>
+                </div>
+                <div class="poll-vote-row">
+                  <button type="button" class="filter-pill ${myVote === 'yes' ? 'active' : ''}" data-cast-poll="${escapeHtml(opt.id)}:yes">⭕ 可以（${opt.yes.length}）</button>
+                  <button type="button" class="filter-pill ${myVote === 'maybe' ? 'active' : ''}" data-cast-poll="${escapeHtml(opt.id)}:maybe">🔺 待確認（${opt.maybe.length}）</button>
+                  <button type="button" class="filter-pill ${myVote === 'no' ? 'active' : ''}" data-cast-poll="${escapeHtml(opt.id)}:no">❌ 不行（${opt.no.length}）</button>
+                </div>
+                <div class="dest-tag">
+                  ⭕ ${escapeHtml(opt.yes.join('、') || '無')} ｜ 🔺 ${escapeHtml(opt.maybe.join('、') || '無')} ｜ ❌ ${escapeHtml(opt.no.join('、') || '無')}
+                </div>
+              </div>`;
+          }).join('')}`;
   } else if (state.activeTripTab === 'expenses') {
     const expenses = Array.isArray(activeTrip.expenses) ? activeTrip.expenses : [];
     const summary = calculateExpenseSummary(expenses);
@@ -1477,9 +1769,58 @@ function renderPlannerView() {
             </div>
           </div>`;
       }).join('')}`;
+  } else if (state.activeTripTab === 'memories') {
+    const mem = activeTrip.memories || { sharedAlbumUrl: '', summaryNote: '', dayHighlights: {} };
+    const safeAlbum = sanitizeHttpUrl(mem.sharedAlbumUrl || '');
+    const hlMap = mem.dayHighlights || {};
+    tabBody = `
+      <div class="memory-actions-bar">
+        <button type="button" class="btn-primary btn-sm" id="btn-download-memory-poster">🖼️ 下載紀念拍立得海報 (.png)</button>
+        <button type="button" class="btn-secondary btn-sm" id="btn-batch-mark-visited">✅ 一鍵將本趟景點標記「已踩點」</button>
+        ${backupStops.length > 0 ? `<button type="button" class="btn-secondary btn-sm" id="btn-rollover-backups">🔥 遺珠備案（${backupStops.length}）退回靈感庫標記下次優先</button>` : ''}
+      </div>
+      <form id="form-save-memories" class="form-stack">
+        <div>
+          <label class="field-label" for="mem-album-url">📸 共享相簿連結（Google 相簿／iCloud 共享連結，不佔試算表空間）</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input class="field-input" style="flex:1;min-width:220px" id="mem-album-url" type="url" placeholder="https://photos.app.goo.gl/..." value="${escapeHtml(mem.sharedAlbumUrl || '')}" />
+            ${safeAlbum ? `<a class="btn-secondary" href="${escapeHtml(safeAlbum)}" target="_blank" rel="noopener noreferrer">📸 開啟共享相簿</a>` : ''}
+          </div>
+        </div>
+        <div>
+          <label class="field-label" for="mem-summary">📝 旅程總結與心得（會印在紀念拍立得海報上）</label>
+          <textarea class="field-textarea" id="mem-summary" rows="2" maxlength="600" placeholder="例如：第一次全家人一起自由行，每天笑聲不斷，最難忘嵐山的楓葉！">${escapeHtml(mem.summaryNote || '')}</textarea>
+        </div>
+        <div>
+          <span class="field-label">🏆 每日精選 MVP 與金句日記</span>
+          ${days.map((d) => {
+            const hl = hlMap[String(d.dayNumber)] || {};
+            return `
+              <div class="memory-day-card">
+                <strong style="color:var(--primary)">${escapeHtml(d.title || `Day ${d.dayNumber}`)}</strong>
+                <div class="form-grid-2">
+                  <div>
+                    <label class="field-label" style="font-size:0.78rem">🏆 今日 MVP 景點／美食</label>
+                    <input class="field-input" data-mem-mvp="${d.dayNumber}" maxlength="120" list="dl-day-${d.dayNumber}" placeholder="例如：清水寺、祇園湯豆腐" value="${escapeHtml(hl.mvp || '')}" />
+                    <datalist id="dl-day-${d.dayNumber}">
+                      ${(d.stops || []).map((st) => `<option value="${escapeHtml(st.title)}"></option>`).join('')}
+                    </datalist>
+                  </div>
+                  <div>
+                    <label class="field-label" style="font-size:0.78rem">💬 今日金句／小日記</label>
+                    <input class="field-input" data-mem-quote="${d.dayNumber}" maxlength="260" placeholder="例如：阿公走了兩萬步還說要再走一圈！" value="${escapeHtml(hl.quote || '')}" />
+                  </div>
+                </div>
+              </div>`;
+          }).join('')}
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button type="submit" class="btn-primary">💾 儲存旅途回憶</button>
+        </div>
+      </form>`;
   } else {
     const ext = TRIP_EXTENSIONS.find((x) => x.id === state.activeTripTab);
-    tabBody = `<div class="ext-slot-card"><span class="meta-tag meta-tag-person">預留擴充插槽 · 第二階段</span><h3 style="margin:8px 0 4px">${escapeHtml(ext?.label || '')}</h3><p class="dest-tag" style="margin:0">${escapeHtml(ext?.desc || '')}</p></div>`;
+    tabBody = `<div class="ext-slot-card"><span class="meta-tag meta-tag-person">擴充模組</span><h3 style="margin:8px 0 4px">${escapeHtml(ext?.label || '')}</h3><p class="dest-tag" style="margin:0">${escapeHtml(ext?.desc || '')}</p></div>`;
   }
 
   const printExpSummary = calculateExpenseSummary(activeTrip.expenses || []);
@@ -1543,6 +1884,7 @@ function renderPlannerView() {
             <p class="dest-tag" style="margin:2px 0 0">${escapeHtml(activeTrip.destination)} · ${escapeHtml(String(Math.max(Number(activeTrip.daysCount) || 1, days.length)))} 天${activeTrip.startDate ? ` · ${escapeHtml(activeTrip.startDate)} 出發` : ''}</p>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center" class="no-print">
+            <button type="button" class="btn-secondary btn-sm" id="btn-copy-trip-line">💬 LINE 懶人包</button>
             <button type="button" class="btn-secondary btn-sm" id="btn-export-ics">📅 匯出 .ics</button>
             <button type="button" class="btn-secondary btn-sm" id="btn-print-trip">🖨️ 列印／存 PDF</button>
             <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.84rem;font-weight:600;cursor:pointer">
@@ -1560,7 +1902,7 @@ function renderPlannerView() {
 
         <div class="ext-tabs no-print">
           <button class="filter-pill ${state.activeTripTab === 'itinerary' ? 'active' : ''}" data-trip-tab="itinerary">🗓️ 每日行程</button>
-          ${TRIP_EXTENSIONS.map((e) => `<button class="filter-pill ${state.activeTripTab === e.id ? 'active' : ''}" data-trip-tab="${e.id}">${escapeHtml(e.label)}${e.status === 'coming_soon' ? ' (預留)' : ''}</button>`).join('')}
+          ${TRIP_EXTENSIONS.map((e) => `<button class="filter-pill ${state.activeTripTab === e.id ? 'active' : ''}" data-trip-tab="${e.id}">${escapeHtml(e.label)}</button>`).join('')}
         </div>
         ${tabBody}
       </div>
@@ -1758,10 +2100,17 @@ function renderModal() {
       bodyHtml = `
         <ul class="help-step-list">
           <li class="help-step-card">
-            <h3 class="help-step-title">📱 安裝到手機主畫面（像原生 App 一樣開啟）</h3>
+            <h3 class="help-step-title">📱 安裝到手機主畫面（支援離線＆系統分享直存）</h3>
             <p class="help-step-desc">
               <strong>iPhone（Safari）</strong>：點底部「分享」圖示 ➔「加入主畫面」。<br/>
-              <strong>Android（Chrome）</strong>：點右上角「⋮」➔「安裝應用程式」或「加到主畫面」。
+              <strong>Android（Chrome）</strong>：點右上角「⋮」➔「安裝應用程式」；安裝後在 IG／地圖／網頁按系統「分享 ➔ 旅伴圈」即可直接帶入連結收錄！<br/>
+              <strong>飛機／地下室離線用</strong>：有網路時開過一次行程或長輩手冊，斷網重開仍可查看行程與大字問路卡。
+            </p>
+          </li>
+          <li class="help-step-card">
+            <h3 class="help-step-title">🎲 週末扭蛋・🚕 問路卡・☔ 備案口袋</h3>
+            <p class="help-step-desc">
+              平時不知道去哪？在靈感庫點「<strong>🎲 週末扭蛋</strong>」抽出順路高票組合；出門遇到語言不通按「<strong>🚕 問路卡</strong>」全螢幕大字＋語音唸給司機聽；遇到下雨客滿可在行程下方「<strong>☔ 備案口袋</strong>」一鍵對調替換！
             </p>
           </li>
           <li class="help-step-card">
@@ -1922,7 +2271,302 @@ function renderModal() {
         </div>
       </div>`;
   }
+  if (state.modal.kind === 'driverCard') {
+    const spec = state.modal.spec;
+    if (!spec) return '';
+    return `
+      <div class="modal-backdrop driver-card-backdrop" id="driver-card-backdrop">
+        <div class="driver-card-sheet" role="dialog" aria-modal="true" aria-label="給司機與店員看大字問路卡">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <span class="meta-tag meta-tag-person">${escapeHtml(spec.regionLabel)}</span>
+            <button type="button" class="icon-btn" id="btn-close-driver-card" aria-label="關閉">✕</button>
+          </div>
+          <div class="driver-greeting">
+            <div>${escapeHtml(spec.greeting)}</div>
+            ${spec.subGreeting ? `<div style="font-size:0.9rem;font-weight:500;margin-top:4px;opacity:0.85">${escapeHtml(spec.subGreeting)}</div>` : ''}
+          </div>
+          <h2 class="driver-place-big">${escapeHtml(spec.title)}</h2>
+          ${spec.address ? `<p class="driver-addr-big">${escapeHtml(spec.address)}</p>` : ''}
+          ${spec.coordsText ? `<div class="dest-tag" style="font-size:0.9rem">📍 GPS：${escapeHtml(spec.coordsText)}</div>` : ''}
+          <div class="driver-card-actions">
+            <button type="button" class="btn-primary" id="btn-speak-driver-card">🔊 語音唸給司機聽</button>
+            <button type="button" class="btn-secondary" id="btn-copy-driver-addr">📋 複製地址</button>
+            <a class="btn-secondary" href="${escapeHtml(spec.navUrl)}" target="_blank" rel="noopener noreferrer">🗺️ 開啟地圖</a>
+          </div>
+          <button type="button" class="btn-ghost btn-sm" id="btn-done-driver-card">關閉問路卡</button>
+        </div>
+      </div>`;
+  }
+
+  if (state.modal.kind === 'spotStamp') {
+    const spot = state.data.spots.find((s) => s.id === state.modal.spotId);
+    if (!spot) return '';
+    const d = state.modal;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="modal-head"><h2 class="modal-title">🏷️ 踩點集章：${escapeHtml(spot.title)}</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          <form id="form-spot-stamp" class="form-stack">
+            <div>
+              <span class="field-label">目前狀態</span>
+              <div class="stamp-choice-grid">
+                ${Object.entries(VERDICT_META).map(([k, vm]) => `
+                  <button type="button" class="filter-pill ${d.verdict === k ? 'active' : ''}" data-pick-verdict="${k}">${vm.emoji} ${vm.label}</button>
+                `).join('')}
+              </div>
+            </div>
+            ${d.verdict !== 'unvisited' && d.verdict !== 'priority' ? `
+              <div>
+                <span class="field-label">私房評分</span>
+                <div class="stamp-choice-grid">
+                  ${[5, 4, 3, 2, 1].map((n) => `
+                    <button type="button" class="filter-pill ${Number(d.rating) === n ? 'active' : ''}" data-pick-rating="${n}">${'★'.repeat(n)}</button>
+                  `).join('')}
+                  <button type="button" class="filter-pill ${!d.rating ? 'active' : ''}" data-pick-rating="0">不評分</button>
+                </div>
+              </div>
+              <div>
+                <label class="field-label" for="stamp-date">造訪日期（選填）</label>
+                <input class="field-input" id="stamp-date" type="date" value="${escapeHtml(d.visitedDate || '')}" />
+              </div>` : ''}
+            <div>
+              <label class="field-label" for="stamp-notes">備註／二訪推薦／避雷短評</label>
+              <textarea class="field-textarea" id="stamp-notes" rows="3" maxlength="900" placeholder="例如：平日下午免排隊、蛋餅超酥脆！">${escapeHtml(d.cleanNotes || '')}</textarea>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px">
+              <button type="button" class="btn-secondary" id="btn-cancel-modal">取消</button>
+              <button type="submit" class="btn-primary">儲存踩點紀錄</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+  }
+
+  if (state.modal.kind === 'gacha') {
+    const circleSpots = state.data.spots.filter((s) => s.circleId === state.activeCircleId);
+    const destSet = [...new Set(circleSpots.map((s) => String(s.destination || '待分類地區').trim() || '待分類地區'))]
+      .sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+    const g = state.gacha;
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="modal-head"><h2 class="modal-title">🎲 週末去哪兒靈感扭蛋機</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          <p class="dest-tag" style="margin:0 0 10px">自動避開「避雷 ⚠️」名單，優先從高票、尚未去過或「下次優先」的口袋名單抽出順路組合！</p>
+          <div class="form-grid-2" style="margin-bottom:12px">
+            <div>
+              <label class="field-label" for="gacha-dest">地區範圍</label>
+              <select class="field-select" id="gacha-dest">
+                <option value="all" ${g.dest === 'all' ? 'selected' : ''}>全部地區</option>
+                ${destSet.map((d) => `<option value="${escapeHtml(d)}" ${g.dest === d ? 'selected' : ''}>${escapeHtml(d)}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="gacha-mode">行程節奏</label>
+              <select class="field-select" id="gacha-mode">
+                <option value="half_day" ${g.mode === 'half_day' ? 'selected' : ''}>🌤️ 半日放鬆（景點＋美食）</option>
+                <option value="full_day" ${g.mode === 'full_day' ? 'selected' : ''}>☀️ 一日輕旅（早＋午＋下午）</option>
+                <option value="food_only" ${g.mode === 'food_only' ? 'selected' : ''}>🍜 只抽一間美食</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:12px">
+            <button type="button" class="btn-primary" id="btn-gacha-roll" style="flex:1">🎲 重新抽一組</button>
+          </div>
+          ${g.picks.length === 0
+            ? '<div class="empty-box">目前條件下沒有可抽的靈感（可能都標成避雷或尚未收藏）。</div>'
+            : `<div class="form-stack">
+                ${g.picks.map((p, idx) => {
+                  const s = p.spot;
+                  const vm = parseSpotVisitMeta(s?.notes || '');
+                  return `
+                    <div class="gacha-slot-card">
+                      <div style="min-width:0">
+                        <div class="dest-tag" style="font-weight:700;color:var(--primary)">${escapeHtml(p.slotLabel)}</div>
+                        <div style="font-weight:700;font-size:1.02rem;margin-top:2px">${escapeHtml(s.title)}</div>
+                        <div class="dest-tag">${escapeHtml(s.destination || '未分類')} · ❤️ ${Number(s.voteCount) || 0}${vm.verdict !== 'unvisited' ? ` · ${VERDICT_META[vm.verdict]?.emoji || ''}${VERDICT_META[vm.verdict]?.label || ''}` : ''}</div>
+                        ${s.address ? `<div class="dest-tag">${escapeHtml(s.address)}</div>` : ''}
+                      </div>
+                      <button type="button" class="btn-secondary btn-sm" data-gacha-reroll="${idx}" style="flex-shrink:0">🔄 換一個</button>
+                    </div>`;
+                }).join('')}
+              </div>
+              <div style="display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:14px">
+                <button type="button" class="btn-secondary btn-sm" id="btn-gacha-copy-line">📋 複製提案貼 LINE</button>
+                <button type="button" class="btn-primary btn-sm" id="btn-gacha-create-trip">🗓️ 一鍵建立週末計畫</button>
+              </div>`}
+        </div>
+      </div>`;
+  }
+
+  if (state.modal.kind === 'passport') {
+    const circle = state.data.circles.find((c) => c.id === state.activeCircleId) || null;
+    const cSpots = state.data.spots.filter((s) => s.circleId === state.activeCircleId);
+    const cTrips = state.data.trips.filter((t) => t.circleId === state.activeCircleId);
+    const pp = computeCirclePassport(circle, cSpots, cTrips);
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="modal-head"><h2 class="modal-title">🌍 足跡護照：${escapeHtml(pp.circleEmoji)} ${escapeHtml(pp.circleName)}</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          <div class="passport-stat-grid">
+            <div class="passport-stat-card"><div class="passport-stat-num">${pp.destinations.length}</div><div class="dest-tag">探索地區</div></div>
+            <div class="passport-stat-card"><div class="passport-stat-num">${pp.visitedCount}</div><div class="dest-tag">已踩點數</div></div>
+            <div class="passport-stat-card"><div class="passport-stat-num">${pp.tripsCount}</div><div class="dest-tag">出遊趟數</div></div>
+            <div class="passport-stat-card"><div class="passport-stat-num">${pp.totalTripDays}</div><div class="dest-tag">累積天數</div></div>
+          </div>
+          <p class="dest-tag" style="margin:10px 0 0">尚未踩點口袋名單：<strong>${pp.unvisitedCount}</strong> 筆 ｜ 下次優先：<strong>${pp.priorityCount}</strong> 筆 ｜ 已定位路線總長約 <strong>${pp.totalRouteKm} km</strong></p>
+          ${pp.destinations.length > 0 ? `
+            <div style="margin-top:12px">
+              <span class="field-label">🗺️ 解鎖地區徽章</span>
+              <div class="import-quick-chips">${pp.destinations.map((d) => `<span class="meta-tag">${escapeHtml(d)}</span>`).join('')}</div>
+            </div>` : ''}
+          <div style="margin-top:14px">
+            <span class="field-label">🔄 必二訪私房殿堂（${pp.revisitSpots.length}）</span>
+            ${pp.revisitSpots.length === 0
+              ? '<div class="empty-box">還沒標記必二訪名單，點靈感卡片右下角「🏷️／✅」就能記下私房五星評價！</div>'
+              : `<ul class="place-results-list">${pp.revisitSpots.map((rs) => `<li class="comment-item" style="margin-bottom:6px"><strong>${escapeHtml(rs.title)}</strong> <span class="dest-tag">· ${escapeHtml(rs.destination)}${rs.rating ? ` · ${'★'.repeat(rs.rating)}` : ''}</span></li>`).join('')}</ul>`}
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:14px">
+            <button type="button" class="btn-secondary" id="btn-cancel-modal">關閉</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (state.modal.kind === 'addDayStop') {
+    const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+    const day = trip?.days?.[state.modal.dayIdx];
+    if (!trip || !day) return '';
+    const isBackupMode = state.modal.target === 'backup';
+    const circleSpots = [...state.data.spots]
+      .filter((s) => s.circleId === trip.circleId)
+      .sort((a, b) => (b.voteCount || 0) - (a.voteCount || 0));
+    const existingSpotIds = new Set();
+    (trip.days || []).forEach((d) => (d.stops || []).forEach((st) => { if (st.spotId) existingSpotIds.add(st.spotId); }));
+    (trip.backupStops || []).forEach((b) => { if (b.spotId) existingSpotIds.add(b.spotId); });
+    const availSpots = circleSpots.filter((s) => !existingSpotIds.has(s.id));
+    const shownSpots = state.modal.showAll ? circleSpots : availSpots;
+    const mode = state.modal.tab || 'spots';
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="modal-head">
+            <h2 class="modal-title">${isBackupMode ? '☔ 新增雨天／客滿備案' : `➕ 補加 Day ${day.dayNumber} 景點`}</h2>
+            <button class="icon-btn" id="btn-close-modal">✕</button>
+          </div>
+          <div class="mode-tabs">
+            <button type="button" class="mode-tab ${mode === 'spots' ? 'active' : ''}" data-addstop-tab="spots">🔖 從靈感庫勾選</button>
+            <button type="button" class="mode-tab ${mode === 'manual' ? 'active' : ''}" data-addstop-tab="manual">✍️ 手動快加</button>
+          </div>
+          ${mode === 'spots'
+            ? `<form id="form-add-daystop-spots" class="form-stack">
+                ${isBackupMode ? `
+                  <div>
+                    <label class="field-label" for="addstop-reason">備案原因標籤</label>
+                    <select class="field-select" id="addstop-reason">
+                      ${Object.entries(BACKUP_REASONS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}
+                    </select>
+                  </div>` : ''}
+                ${shownSpots.length === 0
+                  ? '<div class="empty-box">目前圈內靈感都已在行程中，可改切「✍️ 手動快加」或顯示全部靈感。</div>'
+                  : `<div class="spot-pick-checklist">
+                      ${shownSpots.map((s) => {
+                        const m = CATEGORY_META[s.category] || CATEGORY_META.sight;
+                        return `<label class="select-spot-row"><input type="checkbox" data-addstop-pick="${escapeHtml(s.id)}" /><div><strong>${m.emoji} ${escapeHtml(s.title)}</strong><div class="dest-tag">${escapeHtml(s.destination || '未分類')} · ❤️ ${Number(s.voteCount) || 0}${existingSpotIds.has(s.id) ? ' · 已在行程內' : ''}</div></div></label>`;
+                      }).join('')}
+                    </div>`}
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+                  ${availSpots.length < circleSpots.length ? `<button type="button" class="btn-ghost btn-sm" id="btn-toggle-addstop-all">${state.modal.showAll ? '只看尚未排入的' : `顯示全部靈感（${circleSpots.length}）`}</button>` : '<span></span>'}
+                  <div style="display:flex;gap:8px">
+                    <button type="button" class="btn-secondary" id="btn-cancel-modal">取消</button>
+                    <button type="submit" class="btn-primary" ${shownSpots.length === 0 ? 'disabled' : ''}>${isBackupMode ? '加入備案口袋' : `加入 Day ${day.dayNumber}`}</button>
+                  </div>
+                </div>
+              </form>`
+            : `<form id="form-add-daystop-manual" class="form-stack">
+                <div><label class="field-label" for="ms-title">景點／餐廳名稱 *</label><input class="field-input" id="ms-title" required maxlength="100" placeholder="例如：一蘭拉麵京都" /></div>
+                <div class="form-grid-2">
+                  <div><label class="field-label" for="ms-cat">分類</label><select class="field-select" id="ms-cat">${Object.entries(CATEGORY_META).map(([k, v]) => `<option value="${k}">${v.emoji} ${v.label}</option>`).join('')}</select></div>
+                  ${isBackupMode
+                    ? `<div><label class="field-label" for="ms-reason">備案原因</label><select class="field-select" id="ms-reason">${Object.entries(BACKUP_REASONS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></div>`
+                    : `<div><label class="field-label" for="ms-time">預計時間</label><input class="field-input" id="ms-time" type="time" value="15:00" /></div>`}
+                </div>
+                <div><label class="field-label" for="ms-addr">地址（選填，留空可稍後自動定位）</label><input class="field-input" id="ms-addr" maxlength="200" placeholder="完整地址或英文原名" /></div>
+                <div><label class="field-label" for="ms-notes">備註（選填）</label><input class="field-input" id="ms-notes" maxlength="240" placeholder="預約時間、注意事項…" /></div>
+                <div style="display:flex;justify-content:flex-end;gap:8px">
+                  <button type="button" class="btn-secondary" id="btn-cancel-modal">取消</button>
+                  <button type="submit" class="btn-primary">${isBackupMode ? '加入備案口袋' : `加入 Day ${day.dayNumber}`}</button>
+                </div>
+              </form>`}
+        </div>
+      </div>`;
+  }
+
+  if (state.modal.kind === 'editStop') {
+    const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+    const stop = trip?.days?.[state.modal.dayIdx]?.stops?.[state.modal.stopIdx];
+    if (!stop) return '';
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div class="modal-head"><h2 class="modal-title">✏️ 編輯站點資訊</h2><button class="icon-btn" id="btn-close-modal">✕</button></div>
+          <form id="form-edit-stop" class="form-stack">
+            <div><label class="field-label" for="es-title">站點名稱 *</label><input class="field-input" id="es-title" required maxlength="100" value="${escapeHtml(stop.title)}" /></div>
+            <div class="form-grid-2">
+              <div><label class="field-label" for="es-cat">分類</label><select class="field-select" id="es-cat">${Object.entries(CATEGORY_META).map(([k, v]) => `<option value="${k}" ${stop.category === k ? 'selected' : ''}>${v.emoji} ${v.label}</option>`).join('')}</select></div>
+              <div><label class="field-label" for="es-time">預計時間</label><input class="field-input" id="es-time" type="time" value="${escapeHtml(stop.timeSlot || '09:30')}" /></div>
+            </div>
+            <div><label class="field-label" for="es-addr">地址（給司機看問路卡會用到）</label><input class="field-input" id="es-addr" maxlength="200" value="${escapeHtml(stop.address || '')}" /></div>
+            <div><label class="field-label" for="es-notes">詳細備註</label><textarea class="field-textarea" id="es-notes" rows="2" maxlength="300">${escapeHtml(stop.notes || '')}</textarea></div>
+            <div style="display:flex;justify-content:flex-end;gap:8px">
+              <button type="button" class="btn-secondary" id="btn-cancel-modal">取消</button>
+              <button type="submit" class="btn-primary">儲存變更</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+  }
+
   return '';
+}
+
+function closeDriverCard() {
+  if (typeof window !== 'undefined' && window.speechSynthesis) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore synthesis errors
+    }
+  }
+  state.modal = null;
+  render();
+}
+
+function bindDriverCardEvents() {
+  if (state.modal?.kind !== 'driverCard') return;
+  const spec = state.modal.spec;
+  document.getElementById('btn-close-driver-card')?.addEventListener('click', closeDriverCard);
+  document.getElementById('btn-done-driver-card')?.addEventListener('click', closeDriverCard);
+  document.getElementById('driver-card-backdrop')?.addEventListener('click', (e) => {
+    if (e.target?.id === 'driver-card-backdrop') closeDriverCard();
+  });
+  document.getElementById('btn-copy-driver-addr')?.addEventListener('click', () => {
+    void copyPlainText(spec.address || spec.title, '📋 已複製地址／店名！');
+  });
+  document.getElementById('btn-speak-driver-card')?.addEventListener('click', () => {
+    if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance !== 'function') {
+      showBanner('error', '此瀏覽器暫不支援語音朗讀，可直接把畫面給司機看！');
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(spec.speechText);
+      utter.lang = spec.lang || 'en-US';
+      utter.rate = 0.9;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      showBanner('error', '語音播放失敗，請確認裝置未靜音。');
+    }
+  });
 }
 
 function render() {
@@ -1930,8 +2574,26 @@ function render() {
   if (!root) return;
 
   if (state.route.kind === 'guide') {
-    root.innerHTML = renderPublicGuideView();
+    root.innerHTML = `${renderPublicGuideView()}${state.modal?.kind === 'driverCard' ? renderModal() : ''}`;
     document.getElementById('btn-print-guide')?.addEventListener('click', () => window.print());
+    document.querySelectorAll('[data-guide-driver-stop]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const [dIdx, sIdx] = el.dataset.guideDriverStop.split(':').map(Number);
+        const st = state.publicGuide?.days?.[dIdx]?.stops?.[sIdx];
+        if (!st) return;
+        state.modal = { kind: 'driverCard', spec: buildDriverCardSpec(st, state.publicGuide?.destination || '') };
+        render();
+      });
+    });
+    document.querySelectorAll('[data-guide-driver-log]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const item = state.publicGuide?.logistics?.[Number(el.dataset.guideDriverLog)];
+        if (!item) return;
+        state.modal = { kind: 'driverCard', spec: buildDriverCardSpec(item, state.publicGuide?.destination || '') };
+        render();
+      });
+    });
+    bindDriverCardEvents();
     return;
   }
 
@@ -1964,6 +2626,7 @@ function render() {
           <span class="status-badge">
             <span class="status-dot ${state.cfg.mode === 'cloud' ? '' : 'local'}"></span>
             ${state.cfg.mode === 'cloud' ? '已連線 Google 試算表安全共編' : '目前為本機體驗模式（免綁卡可隨時連線 Google 試算表共編）'}
+            ${!state.isOnline ? '<span class="offline-pill">📴 離線快取中</span>' : ''}
           </span>
           <span class="dest-tag">暱稱：${escapeHtml(state.cfg.displayName)}</span>
         </div>
@@ -1985,6 +2648,7 @@ function render() {
     </div>`;
 
   bindEvents();
+  bindDriverCardEvents();
   if (state.view === 'trips' && state.activeTripTab === 'itinerary' && !state.creatingTrip) {
     const trip = state.data.trips.find((t) => t.id === state.activeTripId);
     const dayIdx = Math.min(state.activeDayIdx, Math.max(0, (trip?.days?.length || 1) - 1));
@@ -2005,7 +2669,14 @@ function persistLocal() {
 
 async function saveTripChanges(trip) {
   if (state.cfg.mode === 'cloud') {
+    if (!state.isOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      persistLocal();
+      render();
+      showBanner('ok', '📴 目前處於離線狀態：變更已先保存在手機本機，恢復網路後點「同步」或再次編輯即可寫入雲端。');
+      return;
+    }
     const res = await callCloudApi(state.cfg, 'saveTrip', { trip });
+    persistLocal();
     if ((trip.expenses || []).length > 0 && res && res.expensesSaved !== true) {
       showBanner('error', '⚠️ 您的 Google Apps Script 尚未更新至 v2，分帳資料尚未寫入雲端試算表！請貼上最新 Code.gs 並點「部署 ➔ 管理部署作業 ➔ 鉛筆編輯 ➔ 版本選新版本 ➔ 部署」（網址不變）後再試。');
       return;
@@ -2136,7 +2807,7 @@ function bindEvents() {
       showBanner('ok', '請先建立第一個旅遊圈，就能馬上收藏靈感！');
       return;
     }
-    state.placeDraft = { title: '', destination: '', category: 'sight', sourceUrl: '', imageUrl: '', summary: '', notes: '', address: '', hasCoords: false, lat: 0, lng: 0, mode: 'url' };
+    state.placeDraft = { title: '', destination: '', category: 'sight', sourceUrl: '', imageUrl: '', summary: '', notes: '', address: '', hasCoords: false, lat: 0, lng: 0, mode: 'url', visitMeta: null };
     state.placeResults = [];
     state.modal = { kind: 'addSpot' };
     render();
@@ -2154,6 +2825,10 @@ function bindEvents() {
     }
   });
 
+  document.getElementById('quick-paste-input')?.addEventListener('input', (e) => {
+    state.pendingSharedText = e.target.value;
+  });
+
   document.getElementById('form-quick-paste')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (state.quickSaving) return;
@@ -2164,6 +2839,7 @@ function bindEvents() {
       return;
     }
 
+    state.pendingSharedText = '';
     state.quickSaving = true;
     render();
     try {
@@ -2432,6 +3108,185 @@ function bindEvents() {
     });
   });
 
+  document.querySelectorAll('[data-visit-filter]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.filterVisit = el.dataset.visitFilter;
+      render();
+    });
+  });
+
+  document.getElementById('btn-copy-spots-line')?.addEventListener('click', () => {
+    const circle = state.data.circles.find((c) => c.id === state.activeCircleId);
+    const circleSpots = state.data.spots.filter((s) => s.circleId === state.activeCircleId);
+    const appUrl = `${window.location.origin}${window.location.pathname}`;
+    const text = buildLineShareText('spots_top', {
+      circleName: circle?.name || '旅伴圈',
+      spots: circleSpots,
+      appUrl,
+    });
+    void copyPlainText(text, '💬 已複製「LINE 催票榜」懶人包！可直接貼進群組揪投票。');
+  });
+
+  document.getElementById('btn-open-passport')?.addEventListener('click', () => {
+    state.modal = { kind: 'passport' };
+    render();
+  });
+
+  const rollGachaNow = () => {
+    const circleSpots = state.data.spots.filter((s) => s.circleId === state.activeCircleId);
+    state.gacha.picks = drawWeekendGacha(circleSpots, {
+      destination: state.gacha.dest,
+      mode: state.gacha.mode,
+    });
+    render();
+  };
+
+  document.getElementById('btn-open-gacha')?.addEventListener('click', () => {
+    state.gacha.dest = state.filterDest || 'all';
+    state.modal = { kind: 'gacha' };
+    rollGachaNow();
+  });
+
+  if (state.modal?.kind === 'gacha') {
+    document.getElementById('gacha-dest')?.addEventListener('change', (e) => {
+      state.gacha.dest = e.target.value;
+      rollGachaNow();
+    });
+    document.getElementById('gacha-mode')?.addEventListener('change', (e) => {
+      state.gacha.mode = e.target.value;
+      rollGachaNow();
+    });
+    document.getElementById('btn-gacha-roll')?.addEventListener('click', rollGachaNow);
+    document.querySelectorAll('[data-gacha-reroll]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const idx = Number(el.dataset.gachaReroll);
+        const circleSpots = state.data.spots.filter((s) => s.circleId === state.activeCircleId);
+        state.gacha.picks = rerollGachaSlot(circleSpots, state.gacha.picks, idx, {
+          destination: state.gacha.dest,
+        });
+        render();
+      });
+    });
+    document.getElementById('btn-gacha-copy-line')?.addEventListener('click', () => {
+      const appUrl = `${window.location.origin}${window.location.pathname}`;
+      const text = buildLineShareText('gacha_pick', {
+        destination: state.gacha.dest,
+        picks: state.gacha.picks,
+        appUrl,
+      });
+      void copyPlainText(text, '📋 已複製週末扭蛋提案！貼進 LINE 喊 +1 就能出發。');
+    });
+    document.getElementById('btn-gacha-create-trip')?.addEventListener('click', async () => {
+      const chosenSpots = state.gacha.picks.map((p) => p.spot).filter(Boolean);
+      if (chosenSpots.length === 0) return;
+      const destLabel = state.gacha.dest !== 'all'
+        ? state.gacha.dest
+        : (chosenSpots[0].destination || '週末');
+      const modeLabel = state.gacha.mode === 'full_day' ? '一日輕旅' : state.gacha.mode === 'food_only' ? '美食踩點' : '半日放鬆';
+      const newTrip = {
+        id: createLocalId('trp'),
+        circleId: state.activeCircleId,
+        title: `🎲 ${destLabel}${modeLabel}提案`,
+        destination: destLabel,
+        startDate: '',
+        daysCount: 1,
+        isPublicGuide: false,
+        includeCodesInGuide: false,
+        guideToken: '',
+        days: generateSmartSchedule(chosenSpots, 1),
+        checklist: [],
+        logistics: [],
+        expenses: [],
+        backupStops: [],
+        datePoll: { options: [] },
+        memories: { sharedAlbumUrl: '', summaryNote: '', dayHighlights: {} },
+      };
+      try {
+        if (state.cfg.mode === 'cloud' && state.isOnline) {
+          const res = await callCloudApi(state.cfg, 'saveTrip', { trip: newTrip });
+          newTrip.id = res.id;
+        }
+        state.data.trips.push(newTrip);
+        persistLocal();
+        state.modal = null;
+        state.activeTripId = newTrip.id;
+        state.activeDayIdx = 0;
+        state.activeTripTab = 'itinerary';
+        state.view = 'trips';
+        state.creatingTrip = false;
+        showBanner('ok', `🎲 已建立「${newTrip.title}」，可直接看地圖導航或邀請親友！`);
+      } catch (err) {
+        showBanner('error', err instanceof Error ? err.message : '建立失敗。');
+      }
+    });
+  }
+
+  document.querySelectorAll('[data-stamp-spot]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const spot = state.data.spots.find((s) => s.id === el.dataset.stampSpot);
+      if (!spot) return;
+      const vm = parseSpotVisitMeta(spot.notes || '');
+      state.modal = {
+        kind: 'spotStamp',
+        spotId: spot.id,
+        verdict: vm.verdict,
+        rating: vm.rating,
+        visitedDate: vm.visitedDate || new Date().toISOString().slice(0, 10),
+        cleanNotes: vm.cleanNotes,
+      };
+      render();
+    });
+  });
+
+  if (state.modal?.kind === 'spotStamp') {
+    document.querySelectorAll('[data-pick-verdict]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const notesEl = document.getElementById('stamp-notes');
+        if (notesEl) state.modal.cleanNotes = notesEl.value;
+        const dateEl = document.getElementById('stamp-date');
+        if (dateEl) state.modal.visitedDate = dateEl.value;
+        state.modal.verdict = el.dataset.pickVerdict;
+        render();
+      });
+    });
+    document.querySelectorAll('[data-pick-rating]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const notesEl = document.getElementById('stamp-notes');
+        if (notesEl) state.modal.cleanNotes = notesEl.value;
+        const dateEl = document.getElementById('stamp-date');
+        if (dateEl) state.modal.visitedDate = dateEl.value;
+        state.modal.rating = Number(el.dataset.pickRating) || 0;
+        render();
+      });
+    });
+    document.getElementById('form-spot-stamp')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const spot = state.data.spots.find((s) => s.id === state.modal?.spotId);
+      if (!spot) return;
+      const cleanNotes = document.getElementById('stamp-notes')?.value.trim() || '';
+      const visitedDate = document.getElementById('stamp-date')?.value.trim() || '';
+      const nextNotes = applySpotVisitMeta(cleanNotes, {
+        verdict: state.modal.verdict,
+        rating: state.modal.rating,
+        visitedDate,
+      });
+      const updated = { ...spot, notes: nextNotes };
+      try {
+        if (state.cfg.mode === 'cloud' && state.isOnline) {
+          await callCloudApi(state.cfg, 'updateSpot', { spotId: spot.id, spot: updated });
+        }
+        spot.notes = nextNotes;
+        persistLocal();
+        const label = VERDICT_META[state.modal.verdict]?.label || '已更新';
+        state.modal = null;
+        showBanner('ok', `🏷️ 已更新「${spot.title}」為【${label}】！`);
+      } catch (err) {
+        state.modal = null;
+        showBanner('error', err instanceof Error ? err.message : '儲存踩點狀態失敗。');
+      }
+    });
+  }
+
   document.querySelectorAll('[data-cat]').forEach((el) => {
     el.addEventListener('click', () => {
       state.filterCat = el.dataset.cat;
@@ -2479,6 +3334,7 @@ function bindEvents() {
     el.addEventListener('click', () => {
       const spot = state.data.spots.find((s) => s.id === el.dataset.editSpot);
       if (!spot) return;
+      const vm = parseSpotVisitMeta(spot.notes || '');
       state.placeDraft = {
         title: spot.title || '',
         destination: spot.destination || '',
@@ -2486,12 +3342,13 @@ function bindEvents() {
         sourceUrl: spot.sourceUrl || '',
         imageUrl: spot.imageUrl || '',
         summary: spot.summary || '',
-        notes: spot.notes || '',
+        notes: vm.cleanNotes,
         address: spot.address || '',
         hasCoords: Boolean(spot.hasCoords),
         lat: Number(spot.lat) || 0,
         lng: Number(spot.lng) || 0,
         mode: spot.sourceUrl ? 'url' : 'manual',
+        visitMeta: vm,
       };
       state.placeResults = [];
       state.modal = { kind: 'addSpot', editingSpotId: spot.id };
@@ -2860,6 +3717,355 @@ function bindEvents() {
         render();
       });
     });
+    document.getElementById('btn-copy-trip-line')?.addEventListener('click', () => {
+      const appUrl = `${window.location.origin}${window.location.pathname}`;
+      const guideUrl = activeTrip.isPublicGuide && activeTrip.guideToken
+        ? (state.cfg.mode === 'cloud'
+            ? `${appUrl}#guide=${encodeURIComponent(activeTrip.id)}&token=${encodeURIComponent(activeTrip.guideToken)}&api=${encodeURIComponent(state.cfg.scriptUrl)}`
+            : `${appUrl}#guide=${encodeURIComponent(activeTrip.id)}&token=${encodeURIComponent(activeTrip.guideToken)}`)
+        : '';
+      const text = buildLineShareText('trip_digest', { trip: activeTrip, appUrl, guideUrl });
+      void copyPlainText(text, '💬 已複製整趟行程「LINE 懶人包」！貼進群組就能讓大家一眼看懂。');
+    });
+
+    document.querySelectorAll('[data-driver-direct]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const [dIdx, sIdx] = el.dataset.driverDirect.split(':').map(Number);
+        const st = activeTrip.days?.[dIdx]?.stops?.[sIdx];
+        if (!st) return;
+        state.modal = { kind: 'driverCard', spec: buildDriverCardSpec(st, activeTrip.destination || '') };
+        render();
+      });
+    });
+
+    document.querySelectorAll('[data-driver-stop]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const st = activeTrip.days?.[state.activeDayIdx]?.stops?.[Number(el.dataset.driverStop)];
+        if (!st) return;
+        state.modal = { kind: 'driverCard', spec: buildDriverCardSpec(st, activeTrip.destination || '') };
+        render();
+      });
+    });
+
+    document.querySelectorAll('[data-driver-log]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const item = activeTrip.logistics?.[Number(el.dataset.driverLog)];
+        if (!item) return;
+        state.modal = { kind: 'driverCard', spec: buildDriverCardSpec(item, activeTrip.destination || '') };
+        render();
+      });
+    });
+
+    document.querySelectorAll('[data-expense-stop]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const st = activeTrip.days?.[state.activeDayIdx]?.stops?.[Number(el.dataset.expenseStop)];
+        if (!st) return;
+        const catMap = { food: 'food', stay: 'stay', shopping: 'shopping', sight: 'ticket', experience: 'ticket' };
+        const dayDate = addDaysIso(activeTrip.startDate, state.activeDayIdx) || new Date().toISOString().slice(0, 10);
+        state.expenseDraft = {
+          ...state.expenseDraft,
+          title: String(st.title || '').slice(0, 80),
+          category: catMap[st.category] || 'other',
+          date: dayDate,
+          amount: '',
+        };
+        state.activeTripTab = 'expenses';
+        render();
+        setTimeout(() => document.getElementById('exp-amount')?.focus(), 40);
+      });
+    });
+
+    document.querySelectorAll('[data-rename-stop]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const stopIdx = Number(el.dataset.renameStop);
+        if (!activeTrip.days?.[state.activeDayIdx]?.stops?.[stopIdx]) return;
+        state.modal = { kind: 'editStop', tripId: activeTrip.id, dayIdx: state.activeDayIdx, stopIdx };
+        render();
+      });
+    });
+
+    if (state.modal?.kind === 'editStop') {
+      document.getElementById('form-edit-stop')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+        const st = trip?.days?.[state.modal.dayIdx]?.stops?.[state.modal.stopIdx];
+        if (!trip || !st) return;
+        st.title = document.getElementById('es-title')?.value.trim() || st.title;
+        st.category = document.getElementById('es-cat')?.value || st.category;
+        st.timeSlot = document.getElementById('es-time')?.value || st.timeSlot;
+        st.address = document.getElementById('es-addr')?.value.trim() || '';
+        st.notes = document.getElementById('es-notes')?.value.trim() || '';
+        state.modal = null;
+        await saveTripChanges(trip);
+        showBanner('ok', `已更新站點「${st.title}」。`);
+      });
+    }
+
+    document.querySelectorAll('[data-stash-stop]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const moved = stashStopToBackup(activeTrip, state.activeDayIdx, Number(el.dataset.stashStop), 'rain');
+        if (!moved) return;
+        await saveTripChanges(activeTrip);
+        showBanner('ok', `☔ 已將「${moved.title}」移至備案口袋，隨時可一鍵換回！`);
+      });
+    });
+
+    document.getElementById('btn-open-add-day-stop')?.addEventListener('click', () => {
+      state.modal = { kind: 'addDayStop', tripId: activeTrip.id, dayIdx: state.activeDayIdx, target: 'day', tab: 'spots', showAll: false };
+      render();
+    });
+    document.getElementById('btn-open-add-backup')?.addEventListener('click', () => {
+      state.modal = { kind: 'addDayStop', tripId: activeTrip.id, dayIdx: state.activeDayIdx, target: 'backup', tab: 'spots', showAll: false };
+      render();
+    });
+
+    if (state.modal?.kind === 'addDayStop') {
+      document.querySelectorAll('[data-addstop-tab]').forEach((el) => {
+        el.addEventListener('click', () => {
+          state.modal.tab = el.dataset.addstopTab;
+          render();
+        });
+      });
+      document.getElementById('btn-toggle-addstop-all')?.addEventListener('click', () => {
+        state.modal.showAll = !state.modal.showAll;
+        render();
+      });
+      document.getElementById('form-add-daystop-spots')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+        if (!trip) return;
+        const checkedIds = [...document.querySelectorAll('[data-addstop-pick]:checked')].map((c) => c.dataset.addstopPick);
+        if (checkedIds.length === 0) {
+          showBanner('error', '請先勾選至少 1 個靈感景點。');
+          return;
+        }
+        const reason = document.getElementById('addstop-reason')?.value || 'spare';
+        const picks = state.data.spots.filter((s) => checkedIds.includes(s.id));
+        let addedCount = 0;
+        if (state.modal.target === 'backup') {
+          picks.forEach((sp) => { if (addSpotDirectlyToBackup(trip, sp, reason)) addedCount += 1; });
+        } else {
+          picks.forEach((sp) => { if (appendStopToTripDay(trip, state.modal.dayIdx, sp)) addedCount += 1; });
+        }
+        const targetLabel = state.modal.target === 'backup' ? '備案口袋' : `Day ${(trip.days[state.modal.dayIdx]?.dayNumber) || 1}`;
+        state.modal = null;
+        await saveTripChanges(trip);
+        showBanner('ok', `已加入 ${addedCount} 個景點到${targetLabel}！`);
+      });
+      document.getElementById('form-add-daystop-manual')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const trip = state.data.trips.find((t) => t.id === state.modal.tripId);
+        if (!trip) return;
+        const title = document.getElementById('ms-title')?.value.trim() || '';
+        if (!title) return;
+        const input = {
+          title,
+          category: document.getElementById('ms-cat')?.value || 'sight',
+          timeSlot: document.getElementById('ms-time')?.value || '',
+          address: document.getElementById('ms-addr')?.value.trim() || '',
+          notes: document.getElementById('ms-notes')?.value.trim() || '',
+          destination: trip.destination || '',
+        };
+        const reason = document.getElementById('ms-reason')?.value || 'rain';
+        if (state.modal.target === 'backup') {
+          addSpotDirectlyToBackup(trip, input, reason);
+        } else {
+          appendStopToTripDay(trip, state.modal.dayIdx, input);
+        }
+        const targetLabel = state.modal.target === 'backup' ? '備案口袋' : `Day ${(trip.days[state.modal.dayIdx]?.dayNumber) || 1}`;
+        state.modal = null;
+        await saveTripChanges(trip);
+        showBanner('ok', `已將「${title}」加入${targetLabel}！`);
+      });
+    }
+
+    document.querySelectorAll('[data-rm-backup]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        activeTrip.backupStops = (activeTrip.backupStops || []).filter((b) => b.id !== el.dataset.rmBackup);
+        await saveTripChanges(activeTrip);
+      });
+    });
+
+    document.querySelectorAll('[data-promote-backup]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const added = promoteBackupToDay(activeTrip, el.dataset.promoteBackup, state.activeDayIdx);
+        if (!added) return;
+        await saveTripChanges(activeTrip);
+        showBanner('ok', `已將「${added.title}」插入 Day ${state.activeDayIdx + 1}！`);
+      });
+    });
+
+    document.querySelectorAll('[data-swap-backup]').forEach((el) => {
+      el.addEventListener('change', async () => {
+        const val = el.value;
+        if (val === '') return;
+        const swapped = swapBackupWithDayStop(activeTrip, el.dataset.swapBackup, state.activeDayIdx, Number(val));
+        if (!swapped) return;
+        await saveTripChanges(activeTrip);
+        showBanner('ok', `🔄 已換入「${swapped.placed.title}」（保留時段 ${swapped.placed.timeSlot}），原站「${swapped.replacedBackup.title}」已放回備案口袋！`);
+      });
+    });
+
+    // Date poll handlers
+    document.getElementById('form-add-poll')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const startDate = document.getElementById('poll-start')?.value.trim() || '';
+      const endDate = document.getElementById('poll-end')?.value.trim() || '';
+      const label = document.getElementById('poll-label')?.value.trim() || '';
+      if (!upsertPollOption(activeTrip, { startDate, endDate, label })) {
+        showBanner('error', '請選擇有效的候選出發日期。');
+        return;
+      }
+      await saveTripChanges(activeTrip);
+    });
+
+    document.querySelectorAll('[data-cast-poll]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const [optId, choice] = el.dataset.castPoll.split(':');
+        const voterName = document.getElementById('poll-voter-name')?.value.trim() || state.cfg.displayName || '我';
+        if (!castPollVote(activeTrip, optId, voterName, choice)) return;
+        await saveTripChanges(activeTrip);
+      });
+    });
+
+    document.querySelectorAll('[data-del-poll]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        removePollOption(activeTrip, el.dataset.delPoll);
+        await saveTripChanges(activeTrip);
+      });
+    });
+
+    document.querySelectorAll('[data-apply-poll-date]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        const opt = activeTrip.datePoll?.options?.find((o) => o.id === el.dataset.applyPollDate);
+        if (!opt) return;
+        activeTrip.startDate = opt.startDate;
+        if (opt.endDate && opt.endDate >= opt.startDate) {
+          const span = Math.round((Date.parse(`${opt.endDate}T00:00:00Z`) - Date.parse(`${opt.startDate}T00:00:00Z`)) / 86400000) + 1;
+          if (span >= 1 && span <= 90) activeTrip.daysCount = Math.max(activeTrip.days?.length || 1, span);
+        }
+        await saveTripChanges(activeTrip);
+        showBanner('ok', `✅ 已將出發日期正式定案為 ${opt.startDate}！`);
+      });
+    });
+
+    document.getElementById('btn-copy-poll-line')?.addEventListener('click', () => {
+      const appUrl = `${window.location.origin}${window.location.pathname}`;
+      const text = buildLineShareText('date_poll', { trip: activeTrip, appUrl });
+      void copyPlainText(text, '💬 已複製喬日期投票召集令！直接貼到 LINE 群組即可。');
+    });
+
+    // Memories tab handlers
+    const readMemoriesFromDom = () => {
+      const albumRaw = document.getElementById('mem-album-url')?.value.trim() || '';
+      const summaryNote = document.getElementById('mem-summary')?.value.trim() || '';
+      const dayHighlights = {};
+      document.querySelectorAll('[data-mem-mvp]').forEach((el) => {
+        const dKey = el.dataset.memMvp;
+        const mvp = el.value.trim();
+        const quote = document.querySelector(`[data-mem-quote="${dKey}"]`)?.value.trim() || '';
+        if (mvp || quote) dayHighlights[dKey] = { mvp, quote };
+      });
+      return {
+        sharedAlbumUrl: sanitizeHttpUrl(albumRaw),
+        summaryNote,
+        dayHighlights,
+      };
+    };
+
+    document.getElementById('form-save-memories')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      activeTrip.memories = readMemoriesFromDom();
+      await saveTripChanges(activeTrip);
+      showBanner('ok', '💾 已儲存旅途回憶與每日金句！');
+    });
+
+    document.getElementById('btn-download-memory-poster')?.addEventListener('click', async () => {
+      try {
+        if (document.getElementById('mem-summary')) {
+          activeTrip.memories = readMemoriesFromDom();
+        }
+        const circle = state.data.circles.find((c) => c.id === activeTrip.circleId);
+        await downloadTripMemoryPoster(activeTrip, circle?.name || '旅伴圈');
+        showBanner('ok', '🖼️ 已下載「旅途紀念拍立得海報 (.png)」，可直接發到 LINE 群組或 IG 限動！');
+      } catch (err) {
+        showBanner('error', err instanceof Error ? err.message : '紀念卡輸出失敗。');
+      }
+    });
+
+    document.getElementById('btn-batch-mark-visited')?.addEventListener('click', async () => {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const stopSpotIds = new Set();
+      (activeTrip.days || []).forEach((d) => (d.stops || []).forEach((st) => {
+        if (st.spotId) stopSpotIds.add(st.spotId);
+      }));
+      let updatedCount = 0;
+      for (const sp of state.data.spots) {
+        if (sp.circleId !== activeTrip.circleId || !stopSpotIds.has(sp.id)) continue;
+        const meta = parseSpotVisitMeta(sp.notes || '');
+        if (meta.visited) continue;
+        const nextNotes = applySpotVisitMeta(meta.cleanNotes, {
+          verdict: 'visited',
+          rating: meta.rating,
+          visitedDate: todayIso,
+        });
+        const nextSpot = { ...sp, notes: nextNotes };
+        if (state.cfg.mode === 'cloud' && state.isOnline) {
+          try {
+            await callCloudApi(state.cfg, 'updateSpot', { spotId: sp.id, spot: nextSpot });
+          } catch {
+            // Keep local stamp update
+          }
+        }
+        sp.notes = nextNotes;
+        updatedCount += 1;
+      }
+      persistLocal();
+      showBanner('ok', updatedCount > 0 ? `✅ 已幫本趟 ${updatedCount} 個靈感景點蓋上「已踩點」印章！可回靈感庫補上星評與二訪推薦。` : '本趟來自靈感庫的景點都已經標記過踩點囉！');
+    });
+
+    document.getElementById('btn-rollover-backups')?.addEventListener('click', async () => {
+      const cSpots = state.data.spots.filter((s) => s.circleId === activeTrip.circleId);
+      const { toUpdate, toCreate } = buildRolloverUpdatesFromBackups(activeTrip, cSpots);
+      let count = 0;
+      for (const upd of toUpdate) {
+        const nextSpot = { ...upd.spot, notes: upd.nextNotes };
+        if (state.cfg.mode === 'cloud' && state.isOnline) {
+          try {
+            await callCloudApi(state.cfg, 'updateSpot', { spotId: upd.spot.id, spot: nextSpot });
+          } catch {
+            // Continue gracefully
+          }
+        }
+        upd.spot.notes = upd.nextNotes;
+        count += 1;
+      }
+      for (const item of toCreate) {
+        const spot = {
+          id: createLocalId('spt'),
+          circleId: activeTrip.circleId,
+          authorName: state.cfg.displayName || '我',
+          authorId: getActorId(),
+          ...item,
+          voterIds: [getActorId()],
+          voteCount: 1,
+        };
+        if (state.cfg.mode === 'cloud' && state.isOnline) {
+          try {
+            const res = await callCloudApi(state.cfg, 'addSpot', { spot });
+            spot.id = res.id;
+          } catch {
+            // Keep local fallback
+          }
+        }
+        state.data.spots.push(spot);
+        count += 1;
+      }
+      activeTrip.backupStops = [];
+      await saveTripChanges(activeTrip);
+      showBanner('ok', `🔥 已將 ${count} 筆遺珠備案轉回靈感庫並標記為「下次優先」，為下一趟旅程留好種子！`);
+    });
+
     document.getElementById('btn-export-ics')?.addEventListener('click', () => {
       const ics = buildTripIcs(activeTrip);
       const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
@@ -3562,7 +4768,10 @@ function bindEvents() {
     const sourceUrl = sanitizeHttpUrl(d.sourceUrl);
     const imageUrl = sanitizeHttpUrl(d.imageUrl);
     const summary = d.summary || '';
-    const notes = document.getElementById('draft-notes').value.trim();
+    const rawNotes = document.getElementById('draft-notes').value.trim();
+    const notes = editingId && d.visitMeta
+      ? applySpotVisitMeta(rawNotes, d.visitMeta)
+      : rawNotes;
     const address = d.address || '';
     const hasCoords = Boolean(d.hasCoords);
     const lat = hasCoords ? Number(d.lat) : 0;
@@ -3797,6 +5006,15 @@ function bindEvents() {
     }
   });
 }
+
+window.addEventListener('online', () => {
+  state.isOnline = true;
+  render();
+});
+window.addEventListener('offline', () => {
+  state.isOnline = false;
+  render();
+});
 
 window.addEventListener('hashchange', () => {
   void initRoute();

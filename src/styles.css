@@ -1668,6 +1668,300 @@ a:hover {
   }
 }
 
+/* --- TripCircle v3.0 UX & Retention Components --- */
+
+.offline-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #fef0e6;
+  color: #b54708;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.live-focus-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, #0e5a5a 0%, #177878 100%);
+  color: #fff;
+}
+
+.live-focus-banner.is-upcoming {
+  background: linear-gradient(135deg, #fef4e2 0%, #fdece8 100%);
+  color: #5a3c12;
+  border: 1px solid #f0d7b5;
+}
+
+.live-focus-title {
+  margin: 2px 0 0;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.live-focus-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-focus-banner .btn-secondary {
+  background: rgba(255, 255, 255, 0.94);
+  color: #0e5a5a;
+  border-color: transparent;
+}
+
+.stamp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.backup-pool-box {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.backup-pool-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.backup-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
+  margin-top: 8px;
+}
+
+.backup-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.stop-extra-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.chip-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chip-action-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+/* Show-to-Driver full-screen high-contrast card */
+.driver-card-backdrop {
+  background: rgba(14, 24, 24, 0.88);
+  padding: 12px;
+}
+
+.driver-card-sheet {
+  background: #fffdf8;
+  color: #102020;
+  border-radius: 22px;
+  padding: 20px;
+  max-width: 560px;
+  width: 100%;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  text-align: center;
+}
+
+.driver-greeting {
+  font-size: clamp(1.18rem, 4.2vw, 1.48rem);
+  font-weight: 700;
+  color: #0e5a5a;
+  line-height: 1.4;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: #e7f3f2;
+}
+
+.driver-place-big {
+  font-size: clamp(1.65rem, 6vw, 2.35rem);
+  font-weight: 800;
+  line-height: 1.25;
+  color: #102020;
+  word-break: break-word;
+  margin: 0;
+}
+
+.driver-addr-big {
+  font-size: clamp(1.06rem, 3.8vw, 1.32rem);
+  font-weight: 600;
+  line-height: 1.45;
+  color: #2f3d3b;
+  padding: 12px;
+  border: 2px solid #d7d0c2;
+  border-radius: 12px;
+  background: #fff;
+  word-break: break-word;
+  margin: 0;
+}
+
+.driver-card-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+.driver-card-actions .btn-primary,
+.driver-card-actions .btn-secondary,
+.driver-card-actions a {
+  justify-content: center;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Gacha & Stamp & Passport & Poll & Memories */
+.gacha-slot-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1.5px solid var(--border-soft);
+  background: var(--bg-subtle);
+}
+
+.stamp-choice-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.poll-option-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1.5px solid var(--border-soft);
+  background: var(--bg-surface);
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.poll-option-card.is-winner {
+  border-color: var(--primary);
+  background: #f4faf9;
+}
+
+.poll-vote-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.passport-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (min-width: 520px) {
+  .passport-stat-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.passport-stat-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-soft);
+  text-align: center;
+}
+
+.passport-stat-num {
+  font-size: 1.45rem;
+  font-weight: 800;
+  color: var(--primary);
+}
+
+.memory-day-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-soft);
+  background: var(--bg-surface);
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.memory-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--primary-soft);
+  margin-bottom: 14px;
+}
+
+.spot-pick-checklist {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.swap-select-compact {
+  min-width: 0;
+  max-width: 180px;
+  padding: 4px 8px;
+  font-size: 0.78rem;
+}
+
 @media print {
   html,
   body {
