@@ -2,7 +2,7 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261225b';
+} from './securityUtils.mjs?v=20261226a';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
@@ -10,7 +10,7 @@ import {
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261225b';
+} from './tripScheduler.mjs?v=20261226a';
 import {
   callCloudApi,
   createLocalId,
@@ -21,14 +21,14 @@ import {
   saveCachedPublicGuide,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261225b';
+} from './apiClient.mjs?v=20261226a';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261225b';
+} from './extensions.mjs?v=20261226a';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -37,7 +37,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261225b';
+} from './expenseSplitter.mjs?v=20261226a';
 import {
   addDaysIso,
   buildGeocodeQueries,
@@ -59,22 +59,29 @@ import {
   resolveGeoScopeSync,
   resolveStopGeoScope,
   searchPlacesCombined,
-} from './tripTools.mjs?v=20261225b';
+} from './tripTools.mjs?v=20261226a';
+import {
+  buildSpotFallbackCoverDataUri,
+  enrichSpotsWithImages,
+  findSpotImageCandidates,
+  isUsableSpotImageUrl,
+  resolveSpotCoverImage,
+} from './spotImageFinder.mjs?v=20261226a';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261225b';
+} from './smartClassifier.mjs?v=20261226a';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261225b';
+} from './itineraryImporter.mjs?v=20261226a';
 import {
   buildImportTemplate,
   extractFileForSpotLibrary,
   extractItineraryFromFile,
-} from './fileImporter.mjs?v=20261225b';
+} from './fileImporter.mjs?v=20261226a';
 import {
   BACKUP_REASONS,
   VERDICT_META,
@@ -97,10 +104,10 @@ import {
   swapBackupWithDayStop,
   tallyDatePoll,
   upsertPollOption,
-} from './retentionTools.mjs?v=20261225b';
+} from './retentionTools.mjs?v=20261226a';
 import {
   downloadTripMemoryPoster,
-} from './memoryCardCanvas.mjs?v=20261225b';
+} from './memoryCardCanvas.mjs?v=20261226a';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -177,6 +184,12 @@ const state = {
     located: 0,
     currentTitle: '',
   },
+  imgBackfill: {
+    running: false,
+    circleId: '',
+    done: 0,
+    total: 0,
+  },
   placeResults: [],
   placeDraft: {
     title: '',
@@ -195,6 +208,12 @@ const state = {
     osmQuery: '',
     globalSearch: false,
     searchStatus: '',
+    imageCandidates: [],
+    imageCursor: -1,
+    imageQuerySig: '',
+    imageLoading: false,
+    imageStatus: '',
+    preferIllustration: false,
   },
   expenseDraft: {
     currency: 'TWD',
@@ -1099,6 +1118,16 @@ function renderSpotsView() {
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             ${circleSpotsAll.length > 0 ? '<button type="button" class="btn-secondary btn-sm" id="btn-open-gacha">🎲 週末扭蛋</button>' : ''}
+            ${(() => {
+              const missingImgCount = circleSpotsAll.filter((sp) => !isUsableSpotImageUrl(sp.imageUrl)).length;
+              const isBackfillingHere = state.imgBackfill.running && state.imgBackfill.circleId === activeCircle.id;
+              if (isBackfillingHere) {
+                return `<button type="button" class="btn-secondary btn-sm" id="btn-backfill-spot-images" disabled>⏳ 補齊配圖中（${state.imgBackfill.done}/${state.imgBackfill.total}）</button>`;
+              }
+              return missingImgCount > 0
+                ? `<button type="button" class="btn-secondary btn-sm" id="btn-backfill-spot-images">🖼️ 補齊配圖（${missingImgCount}）</button>`
+                : '';
+            })()}
             <button type="button" class="btn-secondary btn-sm" id="btn-open-passport">🌍 足跡護照</button>
             ${circleSpotsAll.length > 0 ? '<button type="button" class="btn-ghost btn-sm" id="btn-copy-spots-line">💬 LINE 催票榜</button>' : ''}
             <button class="btn-secondary btn-sm" id="btn-edit-circle">✏️ 編輯圈子</button>
@@ -1118,7 +1147,7 @@ function renderSpotsView() {
             placeholder="直接貼上網址，或整段 LINE 分享訊息（含介紹文字＋網址也行）..."
           >${escapeHtml(state.pendingSharedText || '')}</textarea>
           <button type="submit" class="btn-primary" id="btn-quick-save" ${state.quickSaving ? 'disabled' : ''}>
-            ${state.quickSaving ? '⏳ 自動分析中...' : '⚡ 一鍵儲存並分類'}
+            ${state.quickSaving ? '⏳ 自動分析與配圖中...' : '⚡ 一鍵儲存並分類'}
           </button>
         </form>
         <label class="spot-file-drop" id="spots-file-dropzone" for="spots-file-input">
@@ -1159,7 +1188,7 @@ function renderSpotsView() {
           <button type="button" class="btn-ghost btn-sm" data-download-template="spots_csv">📍 下載靈感名單範本 (.csv)</button>
           <button type="button" class="btn-ghost btn-sm" data-download-template="itinerary_csv">📊 下載行程表範本 (.csv)</button>
         </div>
-        <p class="dest-tag" style="margin:6px 0 0">支援網址、LINE 訊息與 PDF／Word／PPT／Excel／CSV（裝置端免費解析，不上傳雲端）。</p>
+        <p class="dest-tag" style="margin:6px 0 0">支援網址、LINE 訊息與 PDF／Word／PPT／Excel／CSV（裝置端免費解析，不上傳雲端），並自動依主題與內容抓取配圖。</p>
       </section>` : ''}
 
     ${destOptions.length > 0 ? `
@@ -1203,14 +1232,17 @@ function renderSpotsView() {
           const m = CATEGORY_META[s.category] || CATEGORY_META.sight;
           const voted = Array.isArray(s.voterIds) && s.voterIds.includes(actorId);
           const safeSrc = sanitizeHttpUrl(s.sourceUrl);
-          const safeImg = sanitizeHttpUrl(s.imageUrl);
+          const safeImg = isUsableSpotImageUrl(s.imageUrl) ? sanitizeHttpUrl(s.imageUrl) : '';
+          const fallbackCover = buildSpotFallbackCoverDataUri(s);
           const cCount = state.data.comments.filter((c) => c.spotId === s.id).length;
           const vm = parseSpotVisitMeta(s.notes || '');
           const vStyle = VERDICT_META[vm.verdict] || VERDICT_META.unvisited;
           const showStamp = vm.verdict !== 'unvisited';
           return `
             <article class="spot-card">
-              ${safeImg ? `<img class="spot-cover" src="${escapeHtml(safeImg)}" alt="${escapeHtml(s.title)}" loading="lazy" />` : ''}
+              <div class="spot-cover-wrap">
+                <img class="spot-cover" src="${escapeHtml(safeImg || fallbackCover)}" data-fallback-src="${escapeHtml(fallbackCover)}" alt="${escapeHtml(s.title)}" referrerpolicy="no-referrer" loading="lazy" />
+              </div>
               <div class="spot-body">
                 <div class="spot-meta-top" style="flex-wrap:wrap;gap:6px">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -2076,6 +2108,23 @@ function renderModal() {
               <div><label class="field-label">分類</label><select class="field-select" id="draft-cat">${Object.entries(CATEGORY_META).map(([k, v]) => `<option value="${k}" ${d.category === k ? 'selected' : ''}>${v.emoji} ${v.label}</option>`).join('')}</select></div>
             </div>
             <div><label class="field-label">推薦理由／備註</label><textarea class="field-textarea" id="draft-notes" maxlength="1000">${escapeHtml(d.notes)}</textarea></div>
+            ${(() => {
+              const safeDraftImg = isUsableSpotImageUrl(d.imageUrl) ? sanitizeHttpUrl(d.imageUrl) : '';
+              const draftFallback = buildSpotFallbackCoverDataUri(d);
+              return `
+                <div class="draft-cover-box">
+                  <span class="field-label" style="margin:0">封面配圖預覽（未指定時將自動依主題與內容抓取）</span>
+                  <img class="draft-cover-img" src="${escapeHtml(safeDraftImg || draftFallback)}" data-fallback-src="${escapeHtml(draftFallback)}" alt="封面預覽" referrerpolicy="no-referrer" />
+                  <div class="draft-cover-actions">
+                    <button type="button" class="btn-secondary btn-sm" id="btn-cycle-spot-image" ${d.imageLoading ? 'disabled' : ''}>
+                      ${d.imageLoading ? '⏳ 抓圖中…' : (safeDraftImg ? '🔄 依內容換一張圖' : '🖼️ 依內容自動抓圖')}
+                    </button>
+                    ${safeDraftImg ? '<button type="button" class="btn-ghost btn-sm" id="btn-use-illustration-cover">🎨 改用主題插畫</button>' : ''}
+                  </div>
+                  <input class="field-input" id="draft-image-url" type="url" placeholder="也可直接貼上封面圖片網址 https://..." value="${escapeHtml(d.imageUrl || '')}" />
+                  ${d.imageStatus ? `<p class="dest-tag" style="margin:0">${escapeHtml(d.imageStatus)}</p>` : ''}
+                </div>`;
+            })()}
             <div style="display:flex;justify-content:flex-end;gap:8px">
               <button type="button" class="btn-secondary" id="btn-cancel-modal">取消</button>
               <button type="submit" class="btn-primary">${isEditing ? '儲存變更' : '加入靈感庫'}</button>
@@ -2957,11 +3006,88 @@ function bindEvents() {
       showBanner('ok', '請先建立第一個旅遊圈，就能馬上收藏靈感！');
       return;
     }
-    state.placeDraft = { title: '', destination: '', category: 'sight', sourceUrl: '', imageUrl: '', summary: '', notes: '', address: '', hasCoords: false, lat: 0, lng: 0, mode: 'url', visitMeta: null, osmQuery: '', globalSearch: false, searchStatus: '' };
+    state.placeDraft = {
+      title: '',
+      destination: '',
+      category: 'sight',
+      sourceUrl: '',
+      imageUrl: '',
+      summary: '',
+      notes: '',
+      address: '',
+      hasCoords: false,
+      lat: 0,
+      lng: 0,
+      mode: 'url',
+      visitMeta: null,
+      osmQuery: '',
+      globalSearch: false,
+      searchStatus: '',
+      imageCandidates: [],
+      imageCursor: -1,
+      imageQuerySig: '',
+      imageLoading: false,
+      imageStatus: '',
+      preferIllustration: false,
+    };
     state.placeResults = [];
     state.modal = { kind: 'addSpot' };
     render();
   });
+
+  document.getElementById('btn-backfill-spot-images')?.addEventListener('click', async () => {
+    if (state.imgBackfill.running || !state.activeCircleId) return;
+    if (!state.isOnline) {
+      showBanner('error', '目前處於離線狀態，請先連上網路再補齊配圖。');
+      return;
+    }
+    const targets = state.data.spots.filter(
+      (sp) => sp.circleId === state.activeCircleId && !isUsableSpotImageUrl(sp.imageUrl),
+    );
+    if (targets.length === 0) {
+      showBanner('ok', '目前旅遊圈的靈感卡片都已經有配圖囉！');
+      return;
+    }
+    state.imgBackfill = { running: true, circleId: state.activeCircleId, done: 0, total: targets.length };
+    render();
+
+    let updated = 0;
+    let done = 0;
+    try {
+      for (const sp of targets) {
+        const imgUrl = await resolveSpotCoverImage(sp, { allowMicrolink: Boolean(sp.sourceUrl), limit: 4 });
+        if (imgUrl) {
+          sp.imageUrl = imgUrl;
+          if (state.cfg.mode === 'cloud' && state.isOnline) {
+            try {
+              await callCloudApi(state.cfg, 'updateSpot', { spotId: sp.id, spot: sp });
+            } catch {
+              // Keep locally resolved cover even if one cloud update fails
+            }
+          }
+          updated += 1;
+        }
+        done += 1;
+        state.imgBackfill.done = done;
+        const btn = document.getElementById('btn-backfill-spot-images');
+        if (btn) btn.textContent = `⏳ 補齊配圖中（${done}/${targets.length}）`;
+      }
+      persistLocal();
+      state.imgBackfill = { running: false, circleId: '', done: 0, total: 0 };
+      const keptSvg = targets.length - updated;
+      showBanner(
+        'ok',
+        keptSvg > 0
+          ? `🖼️ 已補齊 ${updated} 張真實主題照片（其餘 ${keptSvg} 張維持主題插畫封面，絕不空白）！`
+          : `🖼️ 已為全部 ${updated} 張靈感卡片補齊主題照片！`,
+      );
+    } catch (err) {
+      state.imgBackfill = { running: false, circleId: '', done: 0, total: 0 };
+      persistLocal();
+      showBanner('error', err instanceof Error ? err.message : '補齊配圖時發生錯誤，請稍後再試。');
+    }
+  });
+
   document.getElementById('btn-go-planner')?.addEventListener('click', () => {
     openTripWizard(state.filterDest);
   });
@@ -3008,6 +3134,9 @@ function bindEvents() {
       }
       const reverseGeo = coords ? await reverseGeocodeDestination(coords.lat, coords.lng) : null;
       const classified = autoClassifySpot({ rawInput: raw, meta, coords, reverseGeo });
+      if (!isUsableSpotImageUrl(classified.imageUrl)) {
+        classified.imageUrl = state.isOnline ? await resolveSpotCoverImage(classified) : '';
+      }
       const spot = {
         id: createLocalId('spt'),
         circleId: state.activeCircleId,
@@ -3027,7 +3156,8 @@ function bindEvents() {
       state.filterCat = 'all';
       state.quickSaving = false;
       const catLabel = CATEGORY_META[spot.category]?.label || '景點';
-      showBanner('ok', `✅ 已自動收錄「${spot.title}」➔ 【${spot.destination} · ${catLabel}】（若需微調可點卡片上的 ✏️）`);
+      const coverNote = spot.imageUrl ? '・已配圖' : '・已套主題插畫';
+      showBanner('ok', `✅ 已自動收錄「${spot.title}」➔ 【${spot.destination} · ${catLabel}${coverNote}】（若需微調可點卡片上的 ✏️）`);
     } catch (err) {
       state.quickSaving = false;
       showBanner('error', err instanceof Error ? err.message : '一鍵儲存失敗，請稍後再試。');
@@ -3150,8 +3280,13 @@ function bindEvents() {
       voteCount: 1,
     };
     state.spotFileImport.savingBatch = true;
+    state.spotFileImport.statusType = 'info';
+    state.spotFileImport.status = state.isOnline ? '正在依主題自動抓取靈感配圖...' : '正在儲存靈感...';
     render();
     try {
+      if (!isUsableSpotImageUrl(spot.imageUrl) && state.isOnline) {
+        spot.imageUrl = await resolveSpotCoverImage(spot, { allowMicrolink: false, limit: 3 });
+      }
       if (state.cfg.mode === 'cloud') {
         const apiRes = await callCloudApi(state.cfg, 'addSpot', { spot });
         spot.id = apiRes.id;
@@ -3162,7 +3297,7 @@ function bindEvents() {
       state.filterCat = 'all';
       state.spotFileImport = { loading: false, savingBatch: false, fileName: '', status: '', statusType: 'info', result: null };
       const catLabel = CATEGORY_META[spot.category]?.label || '景點';
-      showBanner('ok', `✅ 已將檔案收錄為「${spot.title}」➔ 【${spot.destination} · ${catLabel}】`);
+      showBanner('ok', `✅ 已將檔案收錄為「${spot.title}」➔ 【${spot.destination} · ${catLabel}${spot.imageUrl ? '・已配圖' : '・已套主題插畫'}】`);
     } catch (err) {
       state.spotFileImport.savingBatch = false;
       state.spotFileImport.statusType = 'error';
@@ -3193,11 +3328,23 @@ function bindEvents() {
 
     state.spotFileImport.savingBatch = true;
     state.spotFileImport.statusType = 'info';
-    state.spotFileImport.status = `正在批次收錄 0 / ${toAdd.length}...`;
+    state.spotFileImport.status = state.isOnline
+      ? `正在依內容自動配圖 0 / ${toAdd.length}...`
+      : `正在批次收錄 0 / ${toAdd.length}...`;
     render();
 
     let saved = 0;
     try {
+      if (state.isOnline) {
+        await enrichSpotsWithImages(toAdd, {
+          concurrency: 4,
+          allowMicrolink: false,
+          onProgress: (done, total) => {
+            const statusSpan = document.querySelector('#spots-quick-card .import-status-info span');
+            if (statusSpan) statusSpan.textContent = `正在依內容自動配圖 ${done} / ${total}...`;
+          },
+        });
+      }
       for (const item of toAdd) {
         const spot = {
           id: createLocalId('spt'),
@@ -3502,6 +3649,12 @@ function bindEvents() {
         osmQuery: spot.title || '',
         globalSearch: false,
         searchStatus: '',
+        imageCandidates: [],
+        imageCursor: -1,
+        imageQuerySig: '',
+        imageLoading: false,
+        imageStatus: '',
+        preferIllustration: false,
       };
       state.placeResults = [];
       state.modal = { kind: 'addSpot', editingSpotId: spot.id };
@@ -4262,6 +4415,9 @@ function bindEvents() {
           voterIds: [getActorId()],
           voteCount: 1,
         };
+        if (!isUsableSpotImageUrl(spot.imageUrl) && state.isOnline) {
+          spot.imageUrl = await resolveSpotCoverImage(spot, { allowMicrolink: false, limit: 3 });
+        }
         if (state.cfg.mode === 'cloud' && state.isOnline) {
           try {
             const res = await callCloudApi(state.cfg, 'addSpot', { spot });
@@ -4943,11 +5099,27 @@ function bindEvents() {
     });
   });
 
+  const syncPlaceDraftFromDom = () => {
+    const titleEl = document.getElementById('draft-title');
+    const destEl = document.getElementById('draft-dest');
+    const catEl = document.getElementById('draft-cat');
+    const notesEl = document.getElementById('draft-notes');
+    const urlEl = document.getElementById('draft-url');
+    const imgEl = document.getElementById('draft-image-url');
+    if (titleEl) state.placeDraft.title = titleEl.value;
+    if (destEl) state.placeDraft.destination = destEl.value;
+    if (catEl) state.placeDraft.category = catEl.value;
+    if (notesEl) state.placeDraft.notes = notesEl.value;
+    if (urlEl) state.placeDraft.sourceUrl = urlEl.value.trim();
+    if (imgEl) state.placeDraft.imageUrl = imgEl.value.trim();
+  };
+
   document.getElementById('btn-parse-url')?.addEventListener('click', async () => {
     const raw = document.getElementById('draft-url').value.trim();
     const { url: safe, textWithoutUrl } = extractUrlAndNote(raw);
     if (!safe) return showBanner('error', '請輸入有效的 http:// 或 https:// 網址。');
     state.placeDraft.sourceUrl = safe;
+    state.placeDraft.preferIllustration = false;
     let coords = extractCoordsFromMapUrl(safe);
     let finalUrl = safe;
     if (state.cfg.mode === 'cloud') {
@@ -4955,7 +5127,9 @@ function bindEvents() {
         const res = await callCloudApi(state.cfg, 'unfurlUrl', { url: safe });
         if (res.meta?.title) state.placeDraft.title = res.meta.title;
         if (res.meta?.summary) state.placeDraft.summary = res.meta.summary;
-        if (res.meta?.imageUrl) state.placeDraft.imageUrl = res.meta.imageUrl;
+        if (res.meta?.imageUrl && isUsableSpotImageUrl(res.meta.imageUrl)) {
+          state.placeDraft.imageUrl = res.meta.imageUrl;
+        }
         if (res.meta?.finalUrl) finalUrl = res.meta.finalUrl;
         if (!coords && res.meta?.finalUrl) {
           coords = extractCoordsFromMapUrl(res.meta.finalUrl);
@@ -4982,6 +5156,10 @@ function bindEvents() {
       }
     }
     state.placeDraft.category = classifyCategory(combinedText, finalUrl);
+    if (!isUsableSpotImageUrl(state.placeDraft.imageUrl) && state.isOnline) {
+      state.placeDraft.imageUrl = await resolveSpotCoverImage(state.placeDraft);
+      state.placeDraft.imageStatus = state.placeDraft.imageUrl ? '已自動依主題與網址內容配圖。' : '暫未找到適合實景照，將先套用主題插畫封面。';
+    }
     render();
   });
 
@@ -5069,9 +5247,94 @@ function bindEvents() {
         state.placeDraft.destination = state.filterDest;
       }
       state.placeDraft.searchStatus = '';
+      state.placeDraft.preferIllustration = false;
+      state.placeDraft.imageCandidates = [];
+      state.placeDraft.imageCursor = -1;
       state.placeResults = [];
+      const shouldFetchCover = !isUsableSpotImageUrl(state.placeDraft.imageUrl) && state.isOnline;
+      if (shouldFetchCover) {
+        state.placeDraft.imageLoading = true;
+        state.placeDraft.imageStatus = '正在依地點自動抓取封面圖...';
+      }
       render();
+      if (shouldFetchCover) {
+        const draftRef = state.placeDraft;
+        const targetSig = `${draftRef.title}|${draftRef.destination}`;
+        void resolveSpotCoverImage(draftRef, { allowMicrolink: false, limit: 4 }).then((imgUrl) => {
+          if (state.modal?.kind !== 'addSpot' || `${state.placeDraft.title}|${state.placeDraft.destination}` !== targetSig) return;
+          state.placeDraft.imageLoading = false;
+          if (imgUrl && !isUsableSpotImageUrl(state.placeDraft.imageUrl)) {
+            state.placeDraft.imageUrl = imgUrl;
+            state.placeDraft.imageStatus = '已自動抓到地點配圖（不喜歡可點「換一張圖」）。';
+          } else if (!imgUrl) {
+            state.placeDraft.imageStatus = '暫未找到實景照，已先套用專屬主題插畫封面。';
+          }
+          render();
+        });
+      }
     });
+  });
+
+  document.getElementById('draft-image-url')?.addEventListener('input', (e) => {
+    state.placeDraft.imageUrl = e.target.value.trim();
+    state.placeDraft.preferIllustration = false;
+  });
+
+  document.getElementById('btn-use-illustration-cover')?.addEventListener('click', () => {
+    syncPlaceDraftFromDom();
+    state.placeDraft.imageUrl = '';
+    state.placeDraft.preferIllustration = true;
+    state.placeDraft.imageStatus = '已切換為專屬主題插畫封面。';
+    render();
+  });
+
+  document.getElementById('btn-cycle-spot-image')?.addEventListener('click', async () => {
+    syncPlaceDraftFromDom();
+    const d = state.placeDraft;
+    if (d.imageLoading) return;
+    if (!state.isOnline) {
+      d.imageStatus = '目前處於離線狀態，已套用專屬主題插畫封面。';
+      render();
+      return;
+    }
+    const sig = `${d.title}|${d.destination}|${d.category}|${d.notes}|${d.sourceUrl}`.trim().toLowerCase();
+    d.preferIllustration = false;
+    if (d.imageCandidates.length > 0 && d.imageQuerySig === sig) {
+      const nextCursor = (d.imageCursor + 1) % d.imageCandidates.length;
+      d.imageCursor = nextCursor;
+      d.imageUrl = d.imageCandidates[nextCursor];
+      d.imageStatus = `第 ${nextCursor + 1} / ${d.imageCandidates.length} 張候選配圖（點擊可繼續切換）。`;
+      render();
+      return;
+    }
+    d.imageLoading = true;
+    d.imageStatus = '正在依主題與內容搜尋候選照片...';
+    render();
+    try {
+      const cands = await findSpotImageCandidates({ ...d, imageUrl: '' }, { limit: 8 });
+      if (state.modal?.kind !== 'addSpot') return;
+      d.imageLoading = false;
+      d.imageQuerySig = sig;
+      d.imageCandidates = cands;
+      if (cands.length === 0) {
+        d.imageCursor = -1;
+        d.imageStatus = '暫未找到適合的實拍照，將先使用專屬主題插畫封面（也可手動貼圖片網址）。';
+      } else {
+        const curIdx = cands.indexOf(d.imageUrl);
+        const nextIdx = curIdx >= 0 ? (curIdx + 1) % cands.length : 0;
+        d.imageCursor = nextIdx;
+        d.imageUrl = cands[nextIdx];
+        d.imageStatus = cands.length > 1
+          ? `找到 ${cands.length} 張候選照片（目前第 ${nextIdx + 1} 張，可再點一次換圖）。`
+          : '已抓到 1 張最符合主題的照片！';
+      }
+      render();
+    } catch {
+      if (state.modal?.kind !== 'addSpot') return;
+      d.imageLoading = false;
+      d.imageStatus = '目前無法連線抓圖，已套用專屬主題插畫封面。';
+      render();
+    }
   });
 
   document.getElementById('btn-clear-coords')?.addEventListener('click', () => {
@@ -5090,7 +5353,8 @@ function bindEvents() {
     const destination = document.getElementById('draft-dest').value.trim() || '未分類地區';
     const category = document.getElementById('draft-cat').value;
     const sourceUrl = sanitizeHttpUrl(d.sourceUrl);
-    const imageUrl = sanitizeHttpUrl(d.imageUrl);
+    const manualImgRaw = document.getElementById('draft-image-url')?.value.trim() || d.imageUrl || '';
+    let imageUrl = isUsableSpotImageUrl(manualImgRaw) ? sanitizeHttpUrl(manualImgRaw) : '';
     const summary = d.summary || '';
     const rawNotes = document.getElementById('draft-notes').value.trim();
     const notes = editingId && d.visitMeta
@@ -5100,6 +5364,21 @@ function bindEvents() {
     const hasCoords = Boolean(d.hasCoords);
     const lat = hasCoords ? Number(d.lat) : 0;
     const lng = hasCoords ? Number(d.lng) : 0;
+
+    if (!imageUrl && !d.preferIllustration && state.isOnline) {
+      imageUrl = await resolveSpotCoverImage({
+        title,
+        destination,
+        category,
+        sourceUrl,
+        summary,
+        notes: rawNotes,
+        address,
+        hasCoords,
+        lat,
+        lng,
+      });
+    }
 
     if (editingId) {
       const target = state.data.spots.find((s) => s.id === editingId);
@@ -5328,6 +5607,15 @@ function bindEvents() {
     } catch {
       showBanner('ok', url);
     }
+  });
+
+  document.querySelectorAll('img[data-fallback-src]').forEach((img) => {
+    img.addEventListener('error', () => {
+      const fb = img.dataset.fallbackSrc || '';
+      if (fb && img.src !== fb) {
+        img.src = fb;
+      }
+    });
   });
 }
 

@@ -446,12 +446,46 @@ a:hover {
   box-shadow: var(--shadow-sm);
 }
 
+.spot-cover-wrap {
+  width: 100%;
+  height: 148px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+
 .spot-cover {
   width: 100%;
-  height: 144px;
+  height: 100%;
   object-fit: cover;
   display: block;
   background: var(--bg-subtle);
+}
+
+.draft-cover-box {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.draft-cover-img {
+  width: 100%;
+  height: 148px;
+  object-fit: cover;
+  border-radius: 8px;
+  display: block;
+  background: var(--bg-canvas);
+}
+
+.draft-cover-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .spot-body {

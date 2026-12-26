@@ -950,7 +950,13 @@ function handleUnfurlUrl(rawUrl) {
     var html = resp ? String(resp.getContentText() || '').slice(0, 150000) : '';
     var title = extractMeta(html, 'og:title') || extractTitle(html);
     var summary = extractMeta(html, 'og:description') || extractMeta(html, 'description');
-    var imageUrl = sanitizeHttpUrl(extractMeta(html, 'og:image'));
+    var rawImg =
+      extractMeta(html, 'og:image') ||
+      extractMeta(html, 'og:image:secure_url') ||
+      extractMeta(html, 'twitter:image') ||
+      extractMeta(html, 'twitter:image:src');
+    var resolvedImg = resolveRelativeHttpUrl(current, rawImg);
+    var imageUrl = !isBlockedHostname(resolvedImg) ? sanitizeHttpUrl(resolvedImg) : '';
     return {
       ok: true,
       meta: {
@@ -963,6 +969,20 @@ function handleUnfurlUrl(rawUrl) {
   } catch (e) {
     return { ok: false, error: '該網站目前阻擋自動擷取，您可直接手動填入標題儲存。' };
   }
+}
+
+function resolveRelativeHttpUrl(baseUrl, rawCandidate) {
+  var c = String(rawCandidate || '').trim();
+  if (!c) return '';
+  if (/^https?:\/\//i.test(c)) return c;
+  if (/^\/\//.test(c)) return 'https:' + c;
+  var baseMatch = String(baseUrl || '').match(/^(https?:\/\/[^/?#]+)(\/[^?#]*)?/i);
+  if (!baseMatch) return '';
+  var origin = baseMatch[1];
+  if (c.charAt(0) === '/') return origin + c;
+  var path = baseMatch[2] || '/';
+  var dir = path.slice(0, path.lastIndexOf('/') + 1);
+  return origin + dir + c;
 }
 
 function extractMeta(html, key) {

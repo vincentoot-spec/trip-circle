@@ -38,6 +38,18 @@ import {
   resolveStopGeoScope,
 } from '../src/tripTools.mjs';
 import {
+  buildSpotFallbackCoverDataUri,
+  clearSpotImageCacheForTests,
+  detectCoverVisualTheme,
+  enrichSpotsWithImages,
+  extractDirectImageFromUrl,
+  extractVisualTopics,
+  findSpotImageCandidates,
+  isGoodTravelPhotoCandidate,
+  isUsableSpotImageUrl,
+  resolveSpotCoverImage,
+} from '../src/spotImageFinder.mjs';
+import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
@@ -1576,4 +1588,222 @@ test('isStopOutOfScope flags wrong-country and far wrong-county pins while exemp
     isStopOutOfScope({ title: '大溪老街', hasCoords: true, lat: 24.8835, lng: 121.2877, address: '桃園市大溪區' }, taoyuanTrip),
     false,
   );
+});
+
+test('extractDirectImageFromUrl, isUsableSpotImageUrl, and isGoodTravelPhotoCandidate filter bad assets cleanly', () => {
+  assert.equal(
+    extractDirectImageFromUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'),
+    'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+  );
+  assert.equal(
+    extractDirectImageFromUrl('https://youtu.be/abc123DEF45'),
+    'https://i.ytimg.com/vi/abc123DEF45/hqdefault.jpg',
+  );
+  assert.equal(
+    extractDirectImageFromUrl('https://www.youtube.com/shorts/xyz987UVW12'),
+    'https://i.ytimg.com/vi/xyz987UVW12/hqdefault.jpg',
+  );
+  assert.equal(
+    extractDirectImageFromUrl('https://example.com/photos/kyoto.webp?w=800'),
+    'https://example.com/photos/kyoto.webp?w=800',
+  );
+
+  // Reject Google Maps pins, favicons, SVGs, flags, and locator maps
+  assert.equal(isUsableSpotImageUrl('https://maps.gstatic.com/tactile/pane/default_geocode-2x.png'), false);
+  assert.equal(isUsableSpotImageUrl('https://example.com/favicon.ico'), false);
+  assert.equal(isUsableSpotImageUrl('https://upload.wikimedia.org/wikipedia/commons/thumb/a/a1/Flag_of_Tainan.svg/640px-Flag_of_Tainan.svg.png'), false);
+  assert.equal(
+    isGoodTravelPhotoCandidate({
+      url: 'https://upload.wikimedia.org/wikipedia/commons/a/a1/Taoyuan_map.jpg',
+      title: 'File:桃園市行政區位置圖.jpg',
+      mime: 'image/jpeg',
+      width: 640,
+      height: 480,
+    }),
+    false,
+  );
+  assert.equal(
+    isGoodTravelPhotoCandidate({
+      url: 'https://upload.wikimedia.org/wikipedia/commons/a/a1/Daxi_Old_Street.jpg',
+      title: 'File:Daxi_Old_Street.jpg',
+      mime: 'image/jpeg',
+      width: 640,
+      height: 427,
+    }),
+    true,
+  );
+});
+
+test('resolveSpotCoverImage enforces country bounds on Wikipedia and skips SVGs/maps', async () => {
+  clearSpotImageCacheForTests();
+  const fakeFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('zh.wikipedia.org')) {
+      return {
+        ok: true,
+        json: async () => ({
+          query: {
+            pages: {
+              1: {
+                index: 1,
+                title: '廈門同名老街',
+                pageimage: 'Xiamen_Street.jpg',
+                coordinates: [{ lat: 24.4798, lon: 118.0894 }], // Fujian, outside Taiwan bounds
+                thumbnail: { source: 'https://upload.wikimedia.org/xiamen_wrong.jpg', width: 640, height: 420 },
+              },
+              2: {
+                index: 2,
+                title: '桃園市行政區位置圖',
+                pageimage: 'Taoyuan_location.svg',
+                coordinates: [{ lat: 24.99, lon: 121.3 }],
+                thumbnail: { source: 'https://upload.wikimedia.org/Taoyuan_location.svg.png', width: 640, height: 480 },
+              },
+              3: {
+                index: 3,
+                title: '大溪老街',
+                pageimage: 'Daxi_Old_Street.jpg',
+                coordinates: [{ lat: 24.8835, lon: 121.2877 }],
+                thumbnail: { source: 'https://upload.wikimedia.org/wikipedia/commons/thumb/1/12/Daxi_Old_Street.jpg/640px-Daxi_Old_Street.jpg', width: 640, height: 427 },
+              },
+            },
+          },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ query: { pages: {} } }) };
+  };
+
+  const img = await resolveSpotCoverImage(
+    { title: '大溪老街', destination: '桃園', category: 'sight' },
+    { fetchImpl: fakeFetch, allowMicrolink: false },
+  );
+  assert.ok(img.includes('Daxi_Old_Street.jpg'));
+  clearSpotImageCacheForTests();
+});
+
+test('extractVisualTopics and Wikimedia Commons fallback fetch topic photos for obscure local shops', async () => {
+  clearSpotImageCacheForTests();
+  const douhuaSpot = {
+    title: '巷口阿婆手工豆花',
+    destination: '台南',
+    category: 'food',
+    notes: '夏天必吃冰涼傳統刨冰豆花',
+  };
+  const topics = extractVisualTopics(douhuaSpot);
+  assert.ok(topics.some((t) => t.en.toLowerCase().includes('tofu pudding') || t.en.toLowerCase().includes('shaved ice')));
+
+  const onsenSpot = {
+    title: '礁溪包棟秘境',
+    destination: '宜蘭',
+    category: 'stay',
+    notes: '可以泡溫泉看山景',
+  };
+  assert.equal(detectCoverVisualTheme(onsenSpot), 'stay_onsen');
+
+  const seenUrls = [];
+  const fakeFetch = async (url) => {
+    const u = String(url);
+    seenUrls.push(u);
+    if (u.includes('wikipedia.org')) {
+      return { ok: true, json: async () => ({ query: { pages: {} } }) };
+    }
+    if (u.includes('commons.wikimedia.org')) {
+      assert.ok(decodeURIComponent(u).includes('filetype:bitmap'));
+      return {
+        ok: true,
+        json: async () => ({
+          query: {
+            pages: {
+              10: {
+                index: 1,
+                title: 'File:Flag_of_Tainan.svg',
+                imageinfo: [{ mime: 'image/svg+xml', thumburl: 'https://upload.wikimedia.org/flag.svg.png', thumbwidth: 640, thumbheight: 400 }],
+              },
+              11: {
+                index: 2,
+                title: 'File:Taiwan_Douhua_Dessert.jpg',
+                imageinfo: [{ mime: 'image/jpeg', thumburl: 'https://upload.wikimedia.org/wikipedia/commons/thumb/d/d1/Taiwan_Douhua_Dessert.jpg/640px-Taiwan_Douhua_Dessert.jpg', thumbwidth: 640, thumbheight: 480 }],
+              },
+            },
+          },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+
+  const resolved = await resolveSpotCoverImage(douhuaSpot, { fetchImpl: fakeFetch, allowMicrolink: false });
+  assert.ok(resolved.includes('Taiwan_Douhua_Dessert.jpg'));
+  assert.ok(seenUrls.some((u) => u.includes('commons.wikimedia.org')));
+
+  const batch = [{ ...douhuaSpot, imageUrl: '' }];
+  await enrichSpotsWithImages(batch, { fetchImpl: fakeFetch, allowMicrolink: false, concurrency: 2 });
+  assert.ok(batch[0].imageUrl.includes('Taiwan_Douhua_Dessert.jpg'));
+  clearSpotImageCacheForTests();
+});
+
+test('findSpotImageCandidates deduplicates results and buildSpotFallbackCoverDataUri covers all themes safely', async () => {
+  clearSpotImageCacheForTests();
+  const fakeFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('zh.wikipedia.org')) {
+      return {
+        ok: true,
+        json: async () => ({
+          query: {
+            pages: {
+              1: { index: 1, title: '清水寺', thumbnail: { source: 'https://upload.wikimedia.org/kiyomizu_1.jpg', width: 640, height: 420 } },
+              2: { index: 2, title: '清水寺舞台', thumbnail: { source: 'https://upload.wikimedia.org/kiyomizu_1.jpg', width: 640, height: 420 } },
+              3: { index: 3, title: '東山', thumbnail: { source: 'https://upload.wikimedia.org/kiyomizu_2.jpg', width: 640, height: 420 } },
+            },
+          },
+        }),
+      };
+    }
+    if (u.includes('commons.wikimedia.org')) {
+      return {
+        ok: true,
+        json: async () => ({
+          query: {
+            pages: {
+              4: { index: 1, title: 'File:Kiyomizu_Autumn.jpg', imageinfo: [{ mime: 'image/jpeg', thumburl: 'https://upload.wikimedia.org/kiyomizu_3.jpg', thumbwidth: 640, thumbheight: 420 }] },
+            },
+          },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ query: { pages: {} } }) };
+  };
+
+  const cands = await findSpotImageCandidates(
+    { title: '清水寺', destination: '京都', category: 'sight' },
+    { fetchImpl: fakeFetch, allowMicrolink: false, limit: 5 },
+  );
+  assert.equal(cands.length, 3);
+  assert.deepEqual(cands, [
+    'https://upload.wikimedia.org/kiyomizu_1.jpg',
+    'https://upload.wikimedia.org/kiyomizu_2.jpg',
+    'https://upload.wikimedia.org/kiyomizu_3.jpg',
+  ]);
+
+  const themeSamples = [
+    [{ title: '台南牛肉湯', category: 'food' }, 'food'],
+    [{ title: '京都巷弄咖啡店', category: 'food' }, 'cafe'],
+    [{ title: '礁溪溫泉旅館', category: 'stay' }, 'stay_onsen'],
+    [{ title: '森林露營營地', category: 'stay' }, 'camping'],
+    [{ title: '大溪老街', category: 'sight' }, 'temple_heritage'],
+    [{ title: '墾丁白沙海灘', category: 'sight' }, 'coast_island'],
+  ];
+  for (const [sample, expectedTheme] of themeSamples) {
+    assert.equal(detectCoverVisualTheme(sample), expectedTheme);
+    const uri = buildSpotFallbackCoverDataUri(sample);
+    assert.ok(uri.startsWith('data:image/svg+xml;charset=utf-8,'));
+  }
+
+  // Ensure XML/XSS characters in user titles are safely escaped
+  const xssUri = buildSpotFallbackCoverDataUri({ title: '<script>alert("x")</script>', destination: '台南', category: 'food' });
+  const decoded = decodeURIComponent(xssUri);
+  assert.ok(!decoded.includes('<script>'));
+  assert.ok(decoded.includes('&lt;script&gt;'));
+  clearSpotImageCacheForTests();
 });
