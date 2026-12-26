@@ -1962,6 +1962,62 @@ a:hover {
   font-size: 0.78rem;
 }
 
+/* Country & region locked geocoding indicators */
+.out-of-scope-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #fff4e0;
+  border: 1px solid #f0c27b;
+  color: #8a4b00;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.geo-batch-bar.is-warning {
+  background: #fff4e0;
+  border: 1px solid #f0c27b;
+  color: #8a4b00;
+}
+
+.geo-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.geo-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  border: 1px solid #b8dbd8;
+  color: var(--primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.geo-scope-bar.is-global {
+  background: #fff4e0;
+  border-color: #f0c27b;
+  color: #8a4b00;
+}
+
+.geo-scope-toggle {
+  white-space: nowrap;
+}
+
 @media print {
   html,
   body {

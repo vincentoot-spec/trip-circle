@@ -31,7 +31,11 @@ import {
   findContextPlaceForStop,
   formatDurationMins,
   geocodeStopByName,
+  isCoordInCountryBounds,
   isGeocodableStop,
+  isStopOutOfScope,
+  resolveGeoScopeSync,
+  resolveStopGeoScope,
 } from '../src/tripTools.mjs';
 import {
   autoClassifySpot,
@@ -1378,4 +1382,198 @@ test('computeLiveTripFocus, computeCirclePassport, and buildRolloverUpdatesFromB
   assert.equal(rollover.toCreate.length, 1);
   assert.equal(rollover.toCreate[0].title, '宇治平等院');
   assert.ok(rollover.toCreate[0].notes.includes('【踩點:下次優先】'));
+});
+
+test('isCoordInCountryBounds and Wikipedia/Photon reject cross-sea China leaks and empty countrycodes', async () => {
+  clearGeocodeCacheForTests();
+  // Taiwan bounds accept main island + offshore islands (Penghu, Kinmen, Matsu)
+  assert.equal(isCoordInCountryBounds(25.033, 121.5654, ['tw']), true); // Taipei
+  assert.equal(isCoordInCountryBounds(24.9936, 121.301, ['tw']), true); // Taoyuan
+  assert.equal(isCoordInCountryBounds(23.5712, 119.5793, ['tw']), true); // Penghu
+  assert.equal(isCoordInCountryBounds(24.4321, 118.3171, ['tw']), true); // Kinmen
+  assert.equal(isCoordInCountryBounds(26.1505, 119.9288, ['tw']), true); // Matsu
+  // Taiwan bounds reject Fujian coast cities (Xiamen, Quanzhou, Fuzhou)
+  assert.equal(isCoordInCountryBounds(24.4798, 118.0894, ['tw']), false); // Xiamen
+  assert.equal(isCoordInCountryBounds(24.8741, 118.6757, ['tw']), false); // Quanzhou
+  assert.equal(isCoordInCountryBounds(26.0745, 119.2965, ['tw']), false); // Fuzhou
+
+  const fakeFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('photon.komoot.io')) {
+      return {
+        ok: true,
+        json: async () => ({
+          features: [
+            // Missing countrycode + outside Taiwan (Xiamen) MUST be rejected
+            { geometry: { coordinates: [118.0894, 24.4798] }, properties: { name: '神秘老街' } },
+          ],
+        }),
+      };
+    }
+    if (u.includes('nominatim.openstreetmap.org')) {
+      return { ok: true, json: async () => [] };
+    }
+    if (u.includes('wikipedia.org')) {
+      return {
+        ok: true,
+        json: async () => ({
+          query: {
+            pages: {
+              1: { index: 1, title: '廈門同名景點', description: '中國福建', coordinates: [{ lat: 24.4798, lon: 118.0894 }] },
+              2: { index: 2, title: '福州同名景點', description: '中國福建', coordinates: [{ lat: 26.0745, lon: 119.2965 }] },
+              3: { index: 3, title: '泉州同名景點', description: '中國福建', coordinates: [{ lat: 24.8741, lon: 118.6757 }] },
+            },
+          },
+        }),
+      };
+    }
+    return { ok: false, status: 500, json: async () => ({}) };
+  };
+
+  const res = await geocodeStopByName(
+    { title: '神秘老街', destination: '桃園', category: 'sight' },
+    { minDelayMs: 0, nominatimDelayMs: 0, fetchImpl: fakeFetch },
+  );
+  assert.equal(res.ok, false);
+  clearGeocodeCacheForTests();
+});
+
+test('sub-region distance guard rejects far-away homonyms and prefers local city match', async () => {
+  clearGeocodeCacheForTests();
+  const farOnlyFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('photon.komoot.io')) {
+      return {
+        ok: true,
+        json: async () => ({
+          features: [
+            // Pingtung / Kaohsiung homonyms (> 250 km from Taoyuan) must be rejected
+            { geometry: { coordinates: [120.4879, 22.6719] }, properties: { name: '東門市場', countrycode: 'TW', city: '屏東市' } },
+            { geometry: { coordinates: [120.3014, 22.6273] }, properties: { name: '東門市場', countrycode: 'TW', city: '高雄市' } },
+          ],
+        }),
+      };
+    }
+    if (u.includes('nominatim.openstreetmap.org')) return { ok: true, json: async () => [] };
+    if (u.includes('wikipedia.org')) return { ok: true, json: async () => ({ query: { pages: {} } }) };
+    return { ok: false, status: 500, json: async () => ({}) };
+  };
+
+  const rejected = await geocodeStopByName(
+    { title: '東門市場', destination: '桃園', category: 'food' },
+    { minDelayMs: 0, nominatimDelayMs: 0, fetchImpl: farOnlyFetch },
+  );
+  assert.equal(rejected.ok, false);
+
+  clearGeocodeCacheForTests();
+  const taoyuanVsTaipeiFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('photon.komoot.io')) {
+      return {
+        ok: true,
+        json: async () => ({
+          features: [
+            { geometry: { coordinates: [121.5654, 25.033] }, properties: { name: '成功路市場', countrycode: 'TW', city: '台北市' } },
+            { geometry: { coordinates: [121.312, 24.991] }, properties: { name: '成功路市場', countrycode: 'TW', city: '桃園市' } },
+          ],
+        }),
+      };
+    }
+    return { ok: true, json: async () => [] };
+  };
+
+  const picked = await geocodeStopByName(
+    { title: '成功路市場', destination: '桃園', category: 'food' },
+    { minDelayMs: 0, nominatimDelayMs: 0, fetchImpl: taoyuanVsTaipeiFetch },
+  );
+  assert.equal(picked.ok, true);
+  assert.equal(picked.lat, 24.991);
+  assert.equal(picked.lng, 121.312);
+  clearGeocodeCacheForTests();
+});
+
+test('4-layer scope hierarchy isolates Taiwan origin airports, infers trip title, and qualifies parentheticals', () => {
+  const spainScope = resolveGeoScopeSync(
+    { destination: '' },
+    { tripDestination: '西班牙', dayTitle: 'Day 1~2 · 台北 → 巴塞隆納', tripTitle: '西班牙朝聖之路' },
+  );
+  assert.deepEqual(spainScope.countryCodes, ['es']);
+  assert.equal(spainScope.scopeLabel, '巴塞隆納');
+  assert.equal(spainScope.isSubRegion, true);
+
+  const kentingScope = resolveGeoScopeSync(
+    { destination: '' },
+    { tripDestination: '共同出遊', tripTitle: '2027 墾丁家族三日遊' },
+  );
+  assert.deepEqual(kentingScope.countryCodes, ['tw']);
+  assert.equal(kentingScope.scopeLabel, '墾丁');
+  assert.equal(kentingScope.isSubRegion, true);
+
+  const paren = buildGeocodeQueries(
+    { title: '老街溪步道(河岸公園)', destination: '桃園', category: 'sight' },
+  );
+  assert.equal(paren.countryCode, 'tw');
+  assert.ok(paren.queries[0].includes('桃園'));
+  assert.ok(paren.queries[0].includes('老街溪步道'));
+});
+
+test('resolveStopGeoScope dynamically resolves and caches unlisted countries via Nominatim', async () => {
+  clearGeocodeCacheForTests();
+  let calls = 0;
+  const fakeFetch = async (url) => {
+    calls += 1;
+    assert.ok(String(url).includes('nominatim.openstreetmap.org'));
+    return {
+      ok: true,
+      json: async () => ([{
+        lat: '31.7917',
+        lon: '-7.0926',
+        addresstype: 'country',
+        type: 'country',
+        boundingbox: ['27.66', '35.92', '-13.17', '-0.99'],
+        address: { country_code: 'ma' },
+      }]),
+    };
+  };
+
+  const first = await resolveStopGeoScope({}, { tripDestination: '摩洛哥', fetchImpl: fakeFetch });
+  assert.deepEqual(first.countryCodes, ['ma']);
+  assert.equal(first.countryCode, 'ma');
+  assert.equal(first.needsDynamicLookup, false);
+  assert.equal(calls, 1);
+
+  const second = await resolveStopGeoScope({}, { tripDestination: '摩洛哥', fetchImpl: fakeFetch });
+  assert.deepEqual(second.countryCodes, ['ma']);
+  assert.equal(calls, 1); // Cached!
+  clearGeocodeCacheForTests();
+});
+
+test('isStopOutOfScope flags wrong-country and far wrong-county pins while exempting airports', () => {
+  const kyotoTrip = { title: '京都紅葉之旅', destination: '京都' };
+  assert.equal(
+    isStopOutOfScope({ title: '清水寺', hasCoords: true, lat: 25.033, lng: 121.5654, address: '台北市' }, kyotoTrip),
+    true,
+  );
+  assert.equal(
+    isStopOutOfScope({ title: '金閣寺', hasCoords: true, lat: 40.7128, lng: -74.006, address: 'New York, USA' }, kyotoTrip),
+    true,
+  );
+  assert.equal(
+    isStopOutOfScope({ title: '清水寺', hasCoords: true, lat: 34.9949, lng: 135.785, address: '京都市' }, kyotoTrip),
+    false,
+  );
+  assert.equal(
+    isStopOutOfScope({ title: '桃園國際機場', hasCoords: true, lat: 25.0797, lng: 121.2342, address: '桃園市大園區' }, kyotoTrip),
+    false,
+  );
+
+  const taoyuanTrip = { title: '桃園親子小旅行', destination: '桃園' };
+  assert.equal(
+    isStopOutOfScope({ title: '東門市場', hasCoords: true, lat: 22.6273, lng: 120.3014, address: '高雄市' }, taoyuanTrip),
+    true,
+  );
+  assert.equal(
+    isStopOutOfScope({ title: '大溪老街', hasCoords: true, lat: 24.8835, lng: 121.2877, address: '桃園市大溪區' }, taoyuanTrip),
+    false,
+  );
 });
