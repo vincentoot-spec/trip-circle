@@ -62,12 +62,14 @@ import {
 import { deflateRawSync } from 'node:zlib';
 import {
   buildImportTemplate,
+  cleanOcrExtractedText,
   extractFileForSpotLibrary,
   extractItineraryFromFile,
   parseCsvText,
   parseSpotListRows,
   parseTabularItineraryRows,
   reconstructPdfPageLines,
+  reparseExtractedTextForSpotLibrary,
 } from '../src/fileImporter.mjs';
 import {
   addSpotDirectlyToBackup,
@@ -1806,4 +1808,137 @@ test('findSpotImageCandidates deduplicates results and buildSpotFallbackCoverDat
   assert.ok(!decoded.includes('<script>'));
   assert.ok(decoded.includes('&lt;script&gt;'));
   clearSpotImageCacheForTests();
+});
+
+test('cleanOcrExtractedText repairs CJK spacing, full-width chars, Day headers, time colons, and arrows', () => {
+  const raw = 'Ｄａｙ １ ： 09 : 30  台 北 -> 京 都 清 水 寺 （ 入 內 參 觀 ）\n餐 食 ： 早 餐 / 機 上   晚 餐 / 湯 豆 腐\n住 宿 ： 京 都 大 倉 飯 店\n第 二 天   嵐 山 渡 月 橋 —> 金 閣 寺';
+  const cleaned = cleanOcrExtractedText(raw);
+  assert.ok(cleaned.includes('Day 1：09:30'));
+  assert.ok(cleaned.includes('台北 → 京都清水寺（入內參觀）'));
+  assert.ok(cleaned.includes('住宿：京都大倉飯店'));
+  assert.ok(cleaned.includes('第2天'));
+  assert.ok(cleaned.includes('嵐山渡月橋 → 金閣寺'));
+
+  const parsed = parseAgencyItineraryText(cleaned);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.destination, '京都');
+  assert.equal(parsed.daysCount, 2);
+  assert.ok(parsed.days[0].stops.some((s) => s.title.includes('清水寺')));
+  assert.ok(parsed.days[1].stops.some((s) => s.title.includes('嵐山渡月橋')));
+  assert.ok(parsed.days[1].stops.some((s) => s.title.includes('金閣寺')));
+  assert.ok(parsed.logistics.some((l) => l.kind === 'hotel' && l.title.includes('京都大倉飯店')));
+});
+
+test('hybrid PDF runs OCR only on image pages and merges native + OCR pages cleanly', async () => {
+  const fakePdfBytes = Buffer.from('%PDF-1.7\n%hybrid', 'utf8');
+  const fakePdfAb = fakePdfBytes.buffer.slice(fakePdfBytes.byteOffset, fakePdfBytes.byteOffset + fakePdfBytes.byteLength);
+  const ocrPagesCalled = [];
+
+  const res = await extractItineraryFromFile(
+    { name: 'kyoto_hybrid.pdf', size: fakePdfAb.byteLength, arrayBuffer: async () => fakePdfAb },
+    {
+      pdfjsLoader: async () => ({
+        getDocument: () => ({
+          promise: Promise.resolve({
+            numPages: 2,
+            getPage: async (pageNum) => ({
+              pageNum,
+              getTextContent: async () => ({
+                items: pageNum === 1
+                  ? [
+                      { str: '京都紅葉慢活之旅', transform: [1, 0, 0, 1, 40, 760] },
+                      { str: '第1天 台北 → 清水寺 → 二年坂', transform: [1, 0, 0, 1, 40, 730] },
+                      { str: '住宿：京都大倉飯店', transform: [1, 0, 0, 1, 40, 700] },
+                    ]
+                  : [],
+              }),
+            }),
+          }),
+        }),
+      }),
+      ocrRecognizer: async (_source, ctx) => {
+        ocrPagesCalled.push(ctx.pageNumber);
+        return '第 2 天  嵐 山 竹 林 -> 金 閣 寺\n住 宿 ： 京 都 大 倉 飯 店';
+      },
+    },
+  );
+
+  assert.deepEqual(ocrPagesCalled, [2]);
+  assert.equal(res.wasOcr, true);
+  assert.equal(res.ocrPagesCount, 1);
+  assert.equal(res.formatLabel, 'PDF (圖形 OCR)');
+  assert.equal(res.parsed.ok, true);
+  assert.equal(res.parsed.daysCount, 2);
+  assert.ok(res.parsed.days[0].stops.some((s) => s.title.includes('清水寺')));
+  assert.ok(res.parsed.days[1].stops.some((s) => s.title.includes('金閣寺')));
+});
+
+test('direct PNG/JPG screenshot import runs OCR and supports live text reparse in spot library', async () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+  const pngAb = pngBytes.buffer.slice(pngBytes.byteOffset, pngBytes.byteOffset + pngBytes.byteLength);
+  const ocrText = '台南兩日美食\nDay 1：國華街牛肉湯 -> 神農街\nDay 2：安平古堡 -> 奇美博物館';
+
+  const tourRes = await extractItineraryFromFile(
+    { name: 'tainan_poster.png', size: pngAb.byteLength, arrayBuffer: async () => pngAb },
+    { ocrRecognizer: async () => ocrText },
+  );
+  assert.equal(tourRes.formatLabel, '圖片 OCR');
+  assert.equal(tourRes.wasOcr, true);
+  assert.equal(tourRes.parsed.ok, true);
+  assert.equal(tourRes.parsed.daysCount, 2);
+
+  const spotRes = await extractFileForSpotLibrary(
+    { name: 'tainan_poster.png', size: pngAb.byteLength, arrayBuffer: async () => pngAb },
+    { ocrRecognizer: async () => ocrText },
+  );
+  assert.equal(spotRes.formatLabel, '圖片 OCR');
+  assert.equal(spotRes.wasOcr, true);
+  assert.equal(spotRes.candidateSpots.length, 4);
+
+  const editedText = spotRes.extractedText.replace('神農街', '赤崁樓');
+  const reparsed = reparseExtractedTextForSpotLibrary(editedText, {
+    fileName: 'tainan_poster.png',
+    formatLabel: '圖片 OCR',
+    wasOcr: true,
+  });
+  assert.equal(reparsed.candidateSpots.length, 4);
+  assert.ok(reparsed.candidateSpots.some((s) => s.title.includes('赤崁樓')));
+  assert.ok(!reparsed.candidateSpots.some((s) => s.title.includes('神農街')));
+});
+
+test('AbortSignal stops multi-page scanned PDF OCR early and preserves completed pages', async () => {
+  const fakePdfBytes = Buffer.from('%PDF-1.7\n%scanned4', 'utf8');
+  const fakePdfAb = fakePdfBytes.buffer.slice(fakePdfBytes.byteOffset, fakePdfBytes.byteOffset + fakePdfBytes.byteLength);
+  const ac = new AbortController();
+
+  const res = await extractItineraryFromFile(
+    { name: 'long_scan.pdf', size: fakePdfAb.byteLength, arrayBuffer: async () => fakePdfAb },
+    {
+      signal: ac.signal,
+      pdfjsLoader: async () => ({
+        getDocument: () => ({
+          promise: Promise.resolve({
+            numPages: 4,
+            getPage: async (pageNum) => ({
+              pageNum,
+              getTextContent: async () => ({ items: [] }),
+            }),
+          }),
+        }),
+      }),
+      ocrRecognizer: async (_source, ctx) => {
+        if (ctx.pageNumber === 1) return '第1天 台北 → 清水寺 → 二年坂';
+        if (ctx.pageNumber === 2) {
+          ac.abort();
+          return '第2天 嵐山竹林 → 金閣寺';
+        }
+        throw new Error('Should not OCR pages after abort');
+      },
+    },
+  );
+
+  assert.equal(res.abortedEarly, true);
+  assert.equal(res.ocrPagesCount, 2);
+  assert.equal(res.parsed.ok, true);
+  assert.equal(res.parsed.daysCount, 2);
 });

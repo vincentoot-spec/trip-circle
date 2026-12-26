@@ -2,7 +2,7 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261226a';
+} from './securityUtils.mjs?v=20261226b';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
@@ -10,7 +10,7 @@ import {
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261226a';
+} from './tripScheduler.mjs?v=20261226b';
 import {
   callCloudApi,
   createLocalId,
@@ -21,14 +21,14 @@ import {
   saveCachedPublicGuide,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261226a';
+} from './apiClient.mjs?v=20261226b';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261226a';
+} from './extensions.mjs?v=20261226b';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -37,7 +37,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261226a';
+} from './expenseSplitter.mjs?v=20261226b';
 import {
   addDaysIso,
   buildGeocodeQueries,
@@ -59,29 +59,30 @@ import {
   resolveGeoScopeSync,
   resolveStopGeoScope,
   searchPlacesCombined,
-} from './tripTools.mjs?v=20261226a';
+} from './tripTools.mjs?v=20261226b';
 import {
   buildSpotFallbackCoverDataUri,
   enrichSpotsWithImages,
   findSpotImageCandidates,
   isUsableSpotImageUrl,
   resolveSpotCoverImage,
-} from './spotImageFinder.mjs?v=20261226a';
+} from './spotImageFinder.mjs?v=20261226b';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261226a';
+} from './smartClassifier.mjs?v=20261226b';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261226a';
+} from './itineraryImporter.mjs?v=20261226b';
 import {
   buildImportTemplate,
   extractFileForSpotLibrary,
   extractItineraryFromFile,
-} from './fileImporter.mjs?v=20261226a';
+  reparseExtractedTextForSpotLibrary,
+} from './fileImporter.mjs?v=20261226b';
 import {
   BACKUP_REASONS,
   VERDICT_META,
@@ -104,10 +105,10 @@ import {
   swapBackupWithDayStop,
   tallyDatePoll,
   upsertPollOption,
-} from './retentionTools.mjs?v=20261226a';
+} from './retentionTools.mjs?v=20261226b';
 import {
   downloadTripMemoryPoster,
-} from './memoryCardCanvas.mjs?v=20261226a';
+} from './memoryCardCanvas.mjs?v=20261226b';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -164,17 +165,23 @@ const state = {
     rawText: '',
     fileName: '',
     loading: false,
+    ocrRunning: false,
+    abortController: null,
     status: '',
     statusType: 'info',
     parsed: null,
   },
   spotFileImport: {
     loading: false,
+    ocrRunning: false,
+    abortController: null,
     savingBatch: false,
     fileName: '',
     status: '',
     statusType: 'info',
     result: null,
+    showOcrEditor: false,
+    ocrDraftText: '',
   },
   geoBatch: {
     running: false,
@@ -1151,11 +1158,15 @@ function renderSpotsView() {
           </button>
         </form>
         <label class="spot-file-drop" id="spots-file-dropzone" for="spots-file-input">
-          <input type="file" id="spots-file-input" accept=".pdf,.docx,.pptx,.xlsx,.csv,.tsv,.txt,.md,.doc,.ppt,.xls" hidden ${state.spotFileImport.loading || state.spotFileImport.savingBatch ? 'disabled' : ''} />
-          <span>${state.spotFileImport.loading
-            ? `⏳ 正在裝置端解析「${escapeHtml(state.spotFileImport.fileName)}」…`
-            : '📂 或直接拖曳／點選檔案進來（PDF / Word / PPT / Excel / CSV）'}</span>
+          <input type="file" id="spots-file-input" accept=".pdf,.docx,.pptx,.xlsx,.csv,.tsv,.txt,.md,.png,.jpg,.jpeg,.webp,.doc,.ppt,.xls" hidden ${state.spotFileImport.loading || state.spotFileImport.savingBatch ? 'disabled' : ''} />
+          <span id="spots-ocr-progress-text">${state.spotFileImport.loading
+            ? escapeHtml(state.spotFileImport.status || `⏳ 正在裝置端解析「${state.spotFileImport.fileName}」…`)
+            : '📂 或直接拖曳／點選檔案進來（文字或掃描 PDF / 行程截圖 JPG・PNG / Word / PPT / Excel / CSV）'}</span>
         </label>
+        ${state.spotFileImport.loading && state.spotFileImport.ocrRunning ? `
+          <div class="ocr-action-row">
+            <button type="button" class="btn-secondary btn-sm" id="btn-abort-spot-ocr">⏹️ 停止辨識（先用已辨識頁數）</button>
+          </div>` : ''}
         ${state.spotFileImport.status ? `
           <div class="${state.spotFileImport.statusType === 'ok' ? 'banner-ok' : state.spotFileImport.statusType === 'error' ? 'banner-alert' : 'import-status-info'}" style="margin:8px 0 0">
             <span>${escapeHtml(state.spotFileImport.status)}</span>
@@ -1175,6 +1186,18 @@ function renderSpotsView() {
                 </div>
               </div>
               <p class="dest-tag" style="margin:0">${escapeHtml(sp.summary)}</p>
+              ${sf.result.wasOcr ? `
+                <div>
+                  <button type="button" class="btn-ghost btn-sm" id="btn-toggle-spot-ocr-text">${sf.showOcrEditor ? '🔼 收合辨識文字' : '📝 檢視／微調圖片辨識文字'}</button>
+                  ${sf.showOcrEditor ? `
+                    <div class="ocr-edit-box" style="margin-top:6px">
+                      <label class="field-label" for="spot-ocr-raw-text">裝置端 OCR 辨識原文（若有錯字可直接修改後重新拆解）</label>
+                      <textarea class="field-textarea" id="spot-ocr-raw-text" rows="5">${escapeHtml(sf.ocrDraftText || sf.result.extractedText || '')}</textarea>
+                      <div class="ocr-action-row">
+                        <button type="button" class="btn-secondary btn-sm" id="btn-reparse-spot-ocr-text">🔄 套用文字修改並重新拆解</button>
+                      </div>
+                    </div>` : ''}
+                </div>` : ''}
               <div class="spot-file-actions">
                 <button type="button" class="btn-secondary btn-sm" id="btn-clear-spot-file" ${sf.savingBatch ? 'disabled' : ''}>取消</button>
                 <button type="button" class="btn-secondary btn-sm" id="btn-save-file-as-one-spot" ${sf.savingBatch ? 'disabled' : ''}>🔖 存成 1 張靈感</button>
@@ -1188,7 +1211,7 @@ function renderSpotsView() {
           <button type="button" class="btn-ghost btn-sm" data-download-template="spots_csv">📍 下載靈感名單範本 (.csv)</button>
           <button type="button" class="btn-ghost btn-sm" data-download-template="itinerary_csv">📊 下載行程表範本 (.csv)</button>
         </div>
-        <p class="dest-tag" style="margin:6px 0 0">支援網址、LINE 訊息與 PDF／Word／PPT／Excel／CSV（裝置端免費解析，不上傳雲端），並自動依主題與內容抓取配圖。</p>
+        <p class="dest-tag" style="margin:6px 0 0">支援網址、LINE 訊息／截圖、掃描或文字 PDF／Word／PPT／Excel／CSV（裝置端免費解析與 OCR，不上傳雲端），並自動依主題與內容抓取配圖。</p>
       </section>` : ''}
 
     ${destOptions.length > 0 ? `
@@ -1326,19 +1349,24 @@ function renderPlannerView() {
       ? `
         <div class="form-stack">
           <div>
-            <span class="field-label">方式 A：直接丟檔案進來自動解析（裝置端免費解析，不上傳雲端）</span>
+            <span class="field-label">方式 A：直接丟檔案進來自動解析（裝置端免費解析＋自動 OCR，不上傳雲端）</span>
             <label class="file-dropzone" id="import-file-dropzone" for="import-tour-file">
-              <input type="file" id="import-tour-file" accept=".pdf,.docx,.pptx,.xlsx,.csv,.tsv,.txt,.md,.doc,.ppt,.xls" hidden ${ti.loading ? 'disabled' : ''} />
-              <div class="file-dropzone-title">${ti.loading && ti.fileName ? `⏳ 正在解析「${escapeHtml(ti.fileName)}」…` : '📂 點此選擇檔案，或直接拖曳到這裡'}</div>
+              <input type="file" id="import-tour-file" accept=".pdf,.docx,.pptx,.xlsx,.csv,.tsv,.txt,.md,.png,.jpg,.jpeg,.webp,.doc,.ppt,.xls" hidden ${ti.loading ? 'disabled' : ''} />
+              <div class="file-dropzone-title" id="import-ocr-progress-text">${ti.loading && ti.fileName ? escapeHtml(ti.status || `⏳ 正在解析「${ti.fileName}」…`) : '📂 點此選擇檔案，或直接拖曳到這裡'}</div>
               <div class="file-format-badges">
                 <span class="meta-tag meta-tag-person">PDF</span>
+                <span class="meta-tag meta-tag-person">掃描 PDF / 圖片 OCR</span>
                 <span class="meta-tag">Word .docx</span>
                 <span class="meta-tag">PPT .pptx</span>
                 <span class="meta-tag">Excel .xlsx</span>
                 <span class="meta-tag">CSV / TXT</span>
               </div>
-              <div class="dest-tag">${ti.fileName ? `目前檔案：${escapeHtml(ti.fileName)}` : '上限 20 MB · Excel／CSV 支援「天｜時間｜景點｜地址｜餐食｜住宿」表格或文字行程'}</div>
+              <div class="dest-tag">${ti.fileName ? `目前檔案：${escapeHtml(ti.fileName)}` : '上限 20 MB · 支援文字／掃描圖形 PDF、行程截圖（JPG/PNG/WebP）與 Excel／CSV 表格'}</div>
             </label>
+            ${ti.loading && ti.ocrRunning ? `
+              <div class="ocr-action-row">
+                <button type="button" class="btn-secondary btn-sm" id="btn-abort-tour-ocr">⏹️ 停止辨識（先用已辨識頁數解析）</button>
+              </div>` : ''}
             <div class="template-download-row">
               <span class="dest-tag">📥 要請親友或旅行社填寫？</span>
               <button type="button" class="btn-ghost btn-sm" data-download-template="itinerary_csv">📊 下載 Excel/CSV 範本</button>
@@ -3164,46 +3192,102 @@ function bindEvents() {
     }
   });
 
+  const buildSpotFileStatusMsg = (res) => {
+    const candCount = Array.isArray(res.candidateSpots) ? res.candidateSpots.length : 0;
+    let msg = `[${res.formatLabel}] 已擷取文件重點！確認名稱與地區後即可存入靈感庫。`;
+    if (res.itinerary?.ok) {
+      msg = `[${res.formatLabel}] 偵測到 ${res.itinerary.summaryStats.daysCount} 天行程與 ${candCount} 個景點！可存成 1 張總覽卡、拆成多張靈感，或直接轉成出遊計畫。`;
+    } else if (candCount >= 2) {
+      msg = `[${res.formatLabel}] 偵測到 ${candCount} 筆地點清單！可存成 1 張總覽卡，或一鍵拆成 ${candCount} 張靈感卡片。`;
+    } else if (res.wasOcr) {
+      msg = `[${res.formatLabel}] 已完成圖片文字辨識！若有錯字可於下方微調文字後點「套用文字修改」。`;
+    }
+    if (res.abortedEarly) {
+      msg += '（已依您指示提前停止，以下為目前已辨識頁數的結果）';
+    } else if (res.truncatedOcrPages > 0) {
+      msg += `（已自動辨識前 ${res.ocrPagesCount} 頁圖形頁，其餘 ${res.truncatedOcrPages} 頁已略過）`;
+    }
+    return msg;
+  };
+
   const handleSpotFile = async (file) => {
     if (!file || state.spotFileImport.loading || state.spotFileImport.savingBatch) return;
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
     state.spotFileImport = {
       loading: true,
+      ocrRunning: false,
+      abortController: ac,
       savingBatch: false,
       fileName: String(file.name || '未命名檔案'),
       status: `正在裝置端解析「${file.name}」...`,
       statusType: 'info',
       result: null,
+      showOcrEditor: false,
+      ocrDraftText: '',
     };
     render();
     try {
-      const res = await extractFileForSpotLibrary(file);
+      const res = await extractFileForSpotLibrary(file, {
+        signal: ac?.signal,
+        onProgress: (info) => {
+          const msg = info?.message || `正在辨識文字…`;
+          state.spotFileImport.status = msg;
+          if (!state.spotFileImport.ocrRunning) {
+            state.spotFileImport.ocrRunning = true;
+            render();
+          } else {
+            const dropEl = document.getElementById('spots-ocr-progress-text');
+            if (dropEl) dropEl.textContent = msg;
+            const statusEl = document.querySelector('#spots-quick-card .import-status-info span');
+            if (statusEl) statusEl.textContent = msg;
+          }
+        },
+      });
       const candCount = res.candidateSpots.length;
-      let statusMsg = `[${res.formatLabel}] 已擷取文件重點！確認名稱與地區後即可存入靈感庫。`;
-      if (res.itinerary?.ok) {
-        statusMsg = `[${res.formatLabel}] 偵測到 ${res.itinerary.summaryStats.daysCount} 天行程與 ${candCount} 個景點！可存成 1 張總覽卡、拆成多張靈感，或直接轉成出遊計畫。`;
-      } else if (candCount >= 2) {
-        statusMsg = `[${res.formatLabel}] 偵測到 ${candCount} 筆地點清單！可存成 1 張總覽卡，或一鍵拆成 ${candCount} 張靈感卡片。`;
-      }
       state.spotFileImport = {
         loading: false,
+        ocrRunning: false,
+        abortController: null,
         savingBatch: false,
         fileName: res.fileName,
-        status: statusMsg,
+        status: buildSpotFileStatusMsg(res),
         statusType: 'ok',
         result: res,
+        showOcrEditor: Boolean(res.wasOcr && !res.itinerary?.ok && candCount < 2),
+        ocrDraftText: res.extractedText || '',
       };
     } catch (err) {
       state.spotFileImport = {
         loading: false,
+        ocrRunning: false,
+        abortController: null,
         savingBatch: false,
         fileName: String(file.name || ''),
         status: err instanceof Error ? err.message : '檔案解析失敗，請確認格式。',
         statusType: 'error',
         result: null,
+        showOcrEditor: false,
+        ocrDraftText: '',
       };
     }
     render();
   };
+
+  document.getElementById('quick-paste-input')?.addEventListener('paste', (e) => {
+    const files = e.clipboardData?.files;
+    if (!files || !files.length) return;
+    const imgFile = [...files].find((f) => String(f?.type || '').startsWith('image/'));
+    if (imgFile) {
+      e.preventDefault();
+      void handleSpotFile(imgFile);
+    }
+  });
+
+  document.getElementById('btn-abort-spot-ocr')?.addEventListener('click', () => {
+    state.spotFileImport.abortController?.abort();
+    const el = document.getElementById('spots-ocr-progress-text');
+    if (el) el.textContent = '⏹️ 正在停止並整理已辨識的頁數…';
+  });
 
   document.getElementById('spots-file-input')?.addEventListener('change', (e) => {
     const file = e.target?.files?.[0];
@@ -3259,8 +3343,43 @@ function bindEvents() {
       state.spotFileImport.result.summarySpot.category = e.target.value;
     }
   });
+  document.getElementById('btn-toggle-spot-ocr-text')?.addEventListener('click', () => {
+    syncSpotFilePreviewFromDom();
+    state.spotFileImport.showOcrEditor = !state.spotFileImport.showOcrEditor;
+    render();
+  });
+  document.getElementById('spot-ocr-raw-text')?.addEventListener('input', (e) => {
+    state.spotFileImport.ocrDraftText = e.target.value;
+  });
+  document.getElementById('btn-reparse-spot-ocr-text')?.addEventListener('click', () => {
+    const curRes = state.spotFileImport.result;
+    if (!curRes) return;
+    const edited = document.getElementById('spot-ocr-raw-text')?.value ?? state.spotFileImport.ocrDraftText ?? '';
+    state.spotFileImport.ocrDraftText = edited;
+    const reparsed = reparseExtractedTextForSpotLibrary(edited, {
+      fileName: state.spotFileImport.fileName,
+      formatLabel: curRes.formatLabel || '圖片 OCR',
+      wasOcr: true,
+    });
+    state.spotFileImport.result = reparsed;
+    state.spotFileImport.statusType = 'ok';
+    state.spotFileImport.status = buildSpotFileStatusMsg(reparsed);
+    render();
+  });
   document.getElementById('btn-clear-spot-file')?.addEventListener('click', () => {
-    state.spotFileImport = { loading: false, savingBatch: false, fileName: '', status: '', statusType: 'info', result: null };
+    state.spotFileImport.abortController?.abort();
+    state.spotFileImport = {
+      loading: false,
+      ocrRunning: false,
+      abortController: null,
+      savingBatch: false,
+      fileName: '',
+      status: '',
+      statusType: 'info',
+      result: null,
+      showOcrEditor: false,
+      ocrDraftText: '',
+    };
     render();
   });
 
@@ -3752,23 +3871,59 @@ function bindEvents() {
   const handleImportFile = async (file) => {
     if (!file) return;
     syncTourImportFromDom();
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
     state.tourImport.fileName = String(file.name || '未命名檔案');
     state.tourImport.loading = true;
+    state.tourImport.ocrRunning = false;
+    state.tourImport.abortController = ac;
     state.tourImport.statusType = 'info';
     state.tourImport.status = `正在於您的裝置端解析「${state.tourImport.fileName}」...`;
     render();
     try {
-      const res = await extractItineraryFromFile(file);
+      const res = await extractItineraryFromFile(file, {
+        signal: ac?.signal,
+        onProgress: (info) => {
+          const msg = info?.message || '正在裝置端辨識文字…';
+          state.tourImport.status = msg;
+          if (!state.tourImport.ocrRunning) {
+            state.tourImport.ocrRunning = true;
+            render();
+          } else {
+            const el = document.getElementById('import-ocr-progress-text');
+            if (el) el.textContent = msg;
+          }
+        },
+      });
       state.tourImport.rawText = String(res.extractedText || '').slice(0, 30000);
-      applyParsedTourResult(res.parsed, `[${res.formatLabel}] `);
+      if (res.wasOcr && !res.parsed?.ok) {
+        state.tourImport.parsed = null;
+        state.tourImport.statusType = 'info';
+        const suffix = res.abortedEarly ? '（已依您指示提前停止）' : '';
+        state.tourImport.status = `[${res.formatLabel}] 已完成圖片文字辨識並帶入下方「方式 C」文字框${suffix}！若原圖未標示「Day 1 / 第1天」，您可在文字框補上天數標題或微調錯字後點「⚡ 解析文字行程」。`;
+      } else {
+        applyParsedTourResult(res.parsed, `[${res.formatLabel}] `);
+        if (res.abortedEarly) {
+          state.tourImport.status += '（已依您指示提前停止，僅解析已完成辨識的頁數）';
+        } else if (res.truncatedOcrPages > 0) {
+          state.tourImport.status += `（已自動辨識前 ${res.ocrPagesCount} 頁圖形頁，其餘 ${res.truncatedOcrPages} 頁已略過）`;
+        }
+      }
     } catch (err) {
       state.tourImport.statusType = 'error';
       state.tourImport.status = err instanceof Error ? err.message : '檔案解析失敗，請確認格式或改貼文字。';
     } finally {
       state.tourImport.loading = false;
+      state.tourImport.ocrRunning = false;
+      state.tourImport.abortController = null;
       render();
     }
   };
+
+  document.getElementById('btn-abort-tour-ocr')?.addEventListener('click', () => {
+    state.tourImport.abortController?.abort();
+    const el = document.getElementById('import-ocr-progress-text');
+    if (el) el.textContent = '⏹️ 正在停止並解析目前已辨識的頁數…';
+  });
 
   const runFetchTourUrl = async () => {
     syncTourImportFromDom();

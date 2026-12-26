@@ -14,6 +14,13 @@ const PDFJS_BASES = [
   `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_VERSION}`,
   `https://unpkg.com/pdfjs-dist@${PDFJS_VERSION}`,
 ];
+const MAX_OCR_PDF_PAGES = 15;
+const MIN_NATIVE_PAGE_CHARS = 25;
+const TESSERACT_VERSION = '5.1.1';
+const TESSERACT_URLS = [
+  `https://cdn.jsdelivr.net/npm/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.esm.min.js`,
+  `https://unpkg.com/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.esm.min.js`,
+];
 
 const XML_ENTITIES = {
   amp: '&',
@@ -74,6 +81,40 @@ function isPdfHeader(bytes) {
     && bytes[2] === 0x44 // D
     && bytes[3] === 0x46 // F
     && bytes[4] === 0x2d; // -
+}
+
+function isPngHeader(bytes) {
+  return bytes.length >= 8
+    && bytes[0] === 0x89
+    && bytes[1] === 0x50
+    && bytes[2] === 0x4e
+    && bytes[3] === 0x47;
+}
+
+function isJpegHeader(bytes) {
+  return bytes.length >= 3
+    && bytes[0] === 0xff
+    && bytes[1] === 0xd8
+    && bytes[2] === 0xff;
+}
+
+function isWebpHeader(bytes) {
+  return bytes.length >= 12
+    && bytes[0] === 0x52 // R
+    && bytes[1] === 0x49 // I
+    && bytes[2] === 0x46 // F
+    && bytes[3] === 0x46 // F
+    && bytes[8] === 0x57 // W
+    && bytes[9] === 0x45 // E
+    && bytes[10] === 0x42 // B
+    && bytes[11] === 0x50; // P
+}
+
+function detectImageMime(bytes, ext) {
+  if (isPngHeader(bytes) || ext === 'png') return 'image/png';
+  if (isJpegHeader(bytes) || ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (isWebpHeader(bytes) || ext === 'webp') return 'image/webp';
+  return '';
 }
 
 function normalizeExtractedText(raw) {
@@ -492,7 +533,196 @@ async function defaultPdfjsLoader() {
   );
 }
 
-export async function extractPdfText(rawBytes, options = {}) {
+/**
+ * Post-processes Traditional Chinese + English OCR output for travel itineraries:
+ * normalizes full-width alphanumerics, collapses spurious single spaces between CJK glyphs
+ * while keeping multi-space column separators, and fixes common Day/time/arrow OCR glitches.
+ */
+const CJK_DIGITS = { 零: 0, 一: 1, 二: 2, 兩: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+
+function cjkNumToInt(raw) {
+  const s = String(raw || '').replace(/\s+/g, '');
+  if (!s) return '';
+  if (/^\d+$/.test(s)) return String(Number(s));
+  if (s === '十') return '10';
+  if (s.includes('十')) {
+    const [tens, ones] = s.split('十');
+    const tVal = tens ? (CJK_DIGITS[tens] || 0) : 1;
+    const oVal = ones ? (CJK_DIGITS[ones] || 0) : 0;
+    const total = tVal * 10 + oVal;
+    return total >= 1 && total <= 90 ? String(total) : s;
+  }
+  if (s.length === 1 && Object.prototype.hasOwnProperty.call(CJK_DIGITS, s)) {
+    return String(CJK_DIGITS[s]);
+  }
+  return s;
+}
+
+export function cleanOcrExtractedText(rawOcrText) {
+  const halfWidth = String(rawOcrText || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[０-９Ａ-Ｚａ-ｚ]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+
+  const lines = halfWidth.split('\n').map((rawLine) => {
+    let s = rawLine;
+    // Fix spaced/misread Day headers and CJK Day ranges (converting 第二天 -> 第2天 for itinerary parser)
+    s = s.replace(/\bD[ \t]*a[ \t]*y[ \t]*([0-9lI|]{1,2})\b/gi, (_, d) => `Day ${d.replace(/[lI|]/g, '1')}`);
+    s = s.replace(
+      /第[ \t]*(\d{1,2}(?:[ \t]*[~～\-－][ \t]*\d{1,2})?|[一二三四五六七八九十兩]+)[ \t]*([天日])/g,
+      (_, d, u) => {
+        const compact = d.replace(/\s+/g, '');
+        if (/[~～\-－]/.test(compact)) return `第${compact}${u}`;
+        return `第${cjkNumToInt(compact)}${u}`;
+      },
+    );
+    // Fix spaced time colons (e.g. "09 : 30" -> "09:30"), avoiding "Day 1 ： 09 : 30"
+    s = s.replace(/(?<!Day\s)\b([012]?\d)[ \t]*[:：][ \t]*([0-5]\d)\b(?![ \t]*[:：])/gi, '$1:$2');
+    // Collapse single spaces between adjacent CJK characters (preserve 2+ space column gaps)
+    s = s.replace(/([\u4e00-\u9fff\u3040-\u30ff])[ \t](?=[\u4e00-\u9fff\u3040-\u30ff])/g, '$1');
+    // Keep separator space right after start-of-line CJK Day header (e.g. "第1天 台北")
+    s = s.replace(/^(第(?:\d{1,2}(?:[~～\-－]\d{1,2})?|[一二三四五六七八九十百]+)[天日])(?![ \t:：·\-–—•]|$)/, '$1 ');
+    // Collapse spaces around CJK punctuation
+    s = s.replace(/([\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9])[ \t]+([（《【「『：，。、；！？）》】」』])/g, '$1$2');
+    s = s.replace(/([（《【「『：])[ \t]+([\u4e00-\u9fff\u3040-\u30ffA-Za-z0-9])/g, '$1$2');
+    // Normalize ASCII/OCR arrows
+    s = s.replace(/[ \t]*(?:-->|->|—>|－>|=>|⇒|▶|►)[ \t]*/g, ' → ');
+    return s.trim();
+  });
+
+  return normalizeExtractedText(lines.join('\n'));
+}
+
+function preprocessCanvasForOcr(canvas, ctx) {
+  try {
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const a = d[i + 3] / 255;
+      const r = d[i] * a + 255 * (1 - a);
+      const g = d[i + 1] * a + 255 * (1 - a);
+      const b = d[i + 2] * a + 255 * (1 - a);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const stretched = Math.max(0, Math.min(255, Math.round((lum - 128) * 1.18 + 128)));
+      d[i] = stretched;
+      d[i + 1] = stretched;
+      d[i + 2] = stretched;
+      d[i + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  } catch {
+    // Skip pixel preprocessing if canvas context is tainted or unavailable
+  }
+}
+
+async function renderPdfPageToCanvas(page) {
+  if (typeof document === 'undefined' || typeof page?.getViewport !== 'function' || typeof page?.render !== 'function') {
+    throw new Error('目前環境不支援將 PDF 圖形頁繪製至畫布進行辨識。');
+  }
+  const baseVp = page.getViewport({ scale: 1 });
+  const maxDim = Math.max(baseVp.width || 1, baseVp.height || 1);
+  const scale = Math.min(2.2, Math.max(1.2, 1800 / maxDim));
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(viewport.width));
+  canvas.height = Math.max(1, Math.round(viewport.height));
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  preprocessCanvasForOcr(canvas, ctx);
+  return canvas;
+}
+
+async function renderImageBytesToCanvas(rawBytes, mimeType) {
+  if (typeof document === 'undefined' || typeof Blob === 'undefined') {
+    throw new Error('目前環境不支援圖片畫布解析。');
+  }
+  const blob = new Blob([rawBytes], { type: mimeType || 'image/png' });
+  let source = null;
+  let objectUrl = '';
+  try {
+    if (typeof createImageBitmap === 'function') {
+      source = await createImageBitmap(blob);
+    } else {
+      objectUrl = URL.createObjectURL(blob);
+      source = await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('無法解碼此圖片，請確認圖片未損毀。'));
+        img.src = objectUrl;
+      });
+    }
+    const rawW = source.width || source.naturalWidth || 1;
+    const rawH = source.height || source.naturalHeight || 1;
+    const ratio = Math.min(1, 2000 / Math.max(rawW, rawH));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(rawW * ratio));
+    canvas.height = Math.max(1, Math.round(rawH * ratio));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    preprocessCanvasForOcr(canvas, ctx);
+    return canvas;
+  } finally {
+    if (source && typeof source.close === 'function') {
+      try { source.close(); } catch { /* Ignore */ }
+    }
+    if (objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
+async function defaultTesseractLoader() {
+  let lastErr = null;
+  for (const url of TESSERACT_URLS) {
+    try {
+      const mod = await import(url);
+      if (typeof mod?.createWorker === 'function') return mod;
+      if (typeof mod?.default?.createWorker === 'function') return mod.default;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new Error(
+    `無法載入免費 OCR 辨識元件（可能網路阻擋 CDN）。免費替代方案：上傳到 Google 雲端硬碟 ➔ 按右鍵「以 Google 文件開啟」自動轉文字，再貼到下方「方式 C」。${lastErr?.message ? ` (${lastErr.message})` : ''}`,
+  );
+}
+
+async function createBrowserOcrSession({ tesseractLoader = defaultTesseractLoader, langs = 'chi_tra+eng' } = {}) {
+  const tess = await tesseractLoader();
+  const createWorker = tess?.createWorker;
+  if (typeof createWorker !== 'function') {
+    throw new Error('免費 OCR 元件初始化失敗，請改貼文字。');
+  }
+  let currentLogger = null;
+  const worker = await createWorker(langs, 1, {
+    logger: (msg) => {
+      if (currentLogger) currentLogger(msg);
+    },
+  });
+  return {
+    async recognize(imageSource, onLogger) {
+      currentLogger = typeof onLogger === 'function' ? onLogger : null;
+      try {
+        const res = await worker.recognize(imageSource);
+        return String(res?.data?.text || '');
+      } finally {
+        currentLogger = null;
+      }
+    },
+    async terminate() {
+      try {
+        await worker.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+    },
+  };
+}
+
+export async function extractPdfContent(rawBytes, options = {}) {
   const bytes = toUint8Array(rawBytes);
   if (!isPdfHeader(bytes)) {
     throw new Error('這不是有效的 PDF 檔案（缺少 %PDF- 檔頭）。');
@@ -511,24 +741,212 @@ export async function extractPdfText(rawBytes, options = {}) {
   });
   const pdf = await loadingTask.promise;
   const pageCount = Math.min(Number(pdf?.numPages) || 0, MAX_PDF_PAGES);
-  const pageTexts = [];
+  const pageEntries = [];
 
   for (let p = 1; p <= pageCount; p += 1) {
     const page = await pdf.getPage(p);
     const content = await page.getTextContent();
     const lines = reconstructPdfPageLines(content?.items || []);
-    if (lines.length > 0) {
-      pageTexts.push(lines.join('\n'));
+    const nativeText = lines.join('\n').trim();
+    pageEntries.push({
+      pageNumber: p,
+      page,
+      nativeText,
+      ocrText: '',
+      needsOcr: nativeText.replace(/\s+/g, '').length < MIN_NATIVE_PAGE_CHARS,
+    });
+  }
+
+  const enableOcr = options.enableOcr !== false;
+  const ocrTargets = pageEntries.filter((e) => e.needsOcr);
+  const canRunOcr = enableOcr && (
+    typeof options.ocrRecognizer === 'function'
+    || (typeof document !== 'undefined' && ocrTargets.some((e) => typeof e.page?.render === 'function'))
+  );
+
+  let ocrPagesCount = 0;
+  let truncatedOcrPages = 0;
+  let abortedEarly = false;
+
+  if (ocrTargets.length > 0 && canRunOcr) {
+    const maxOcrPages = Math.max(1, Number(options.maxOcrPages) || MAX_OCR_PDF_PAGES);
+    const targetsToRun = ocrTargets.slice(0, maxOcrPages);
+    truncatedOcrPages = Math.max(0, ocrTargets.length - targetsToRun.length);
+
+    let ocrSession = null;
+    try {
+      for (let idx = 0; idx < targetsToRun.length; idx += 1) {
+        if (options.signal?.aborted) {
+          abortedEarly = true;
+          break;
+        }
+        const entry = targetsToRun[idx];
+        options.onProgress?.({
+          phase: 'ocr',
+          page: entry.pageNumber,
+          ocrIndex: idx + 1,
+          totalOcrPages: targetsToRun.length,
+          percent: 0,
+          message: `⏳ 偵測到圖形頁，正在裝置端免費辨識文字（第 ${idx + 1} / ${targetsToRun.length} 頁）…`,
+        });
+
+        let canvas = null;
+        try {
+          let source = entry.page;
+          if (typeof options.ocrRecognizer !== 'function' || (typeof document !== 'undefined' && typeof entry.page?.render === 'function')) {
+            canvas = await renderPdfPageToCanvas(entry.page);
+            source = canvas;
+          }
+
+          let rawOcr = '';
+          if (typeof options.ocrRecognizer === 'function') {
+            rawOcr = await options.ocrRecognizer(source, {
+              pageNumber: entry.pageNumber,
+              ocrIndex: idx + 1,
+              totalOcrPages: targetsToRun.length,
+              onProgress: options.onProgress,
+              signal: options.signal,
+            });
+          } else {
+            if (!ocrSession) {
+              options.onProgress?.({
+                phase: 'ocr',
+                page: entry.pageNumber,
+                ocrIndex: idx + 1,
+                totalOcrPages: targetsToRun.length,
+                percent: 0,
+                message: '⏳ 首次載入繁中免費 OCR 辨識引擎（瀏覽器會自動快取）…',
+              });
+              ocrSession = await createBrowserOcrSession({ tesseractLoader: options.tesseractLoader });
+            }
+            rawOcr = await ocrSession.recognize(source, (m) => {
+              const pct = typeof m?.progress === 'number' ? Math.round(m.progress * 100) : 0;
+              const loadingLang = /loading|initializing/i.test(m?.status || '');
+              options.onProgress?.({
+                phase: 'ocr',
+                page: entry.pageNumber,
+                ocrIndex: idx + 1,
+                totalOcrPages: targetsToRun.length,
+                percent: pct,
+                message: loadingLang
+                  ? `⏳ 首次載入繁中免費 OCR 辨識引擎（${pct}%）…`
+                  : `⏳ 正在辨識圖形 PDF 文字（第 ${idx + 1} / ${targetsToRun.length} 頁 · ${pct}%）…`,
+              });
+            });
+          }
+
+          entry.ocrText = cleanOcrExtractedText(rawOcr);
+          ocrPagesCount += 1;
+        } finally {
+          if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+        }
+
+        if (options.signal?.aborted) {
+          abortedEarly = true;
+          break;
+        }
+      }
+    } finally {
+      if (ocrSession) await ocrSession.terminate();
     }
   }
 
-  const fullText = pageTexts.join('\n\n').trim();
-  if (pageCount > 0 && fullText.length < 40) {
+  const fullText = pageEntries
+    .map((e) => e.ocrText || e.nativeText)
+    .filter(Boolean)
+    .join('\n\n')
+    .trim();
+
+  if (pageCount > 0 && (fullText.length < 20 || (fullText.length < 40 && ocrPagesCount === 0))) {
     throw new Error(
-      '這份 PDF 看起來是「掃描圖片型 PDF」，瀏覽器無法直接抽字。免費解法：上傳到 Google 雲端硬碟 ➔ 按右鍵「以 Google 文件開啟」會自動辨識文字，再把文字貼到下方「方式 C」即可一鍵解析！',
+      '這份 PDF 看起來是「掃描圖片型 PDF」，目前無法抽取出足夠文字。免費解法：上傳到 Google 雲端硬碟 ➔ 按右鍵「以 Google 文件開啟」會自動辨識文字，再把文字貼到下方「方式 C」即可一鍵解析！',
     );
   }
-  return fullText;
+  return {
+    text: fullText,
+    wasOcr: ocrPagesCount > 0,
+    ocrPagesCount,
+    totalPages: pageCount,
+    truncatedOcrPages,
+    abortedEarly,
+  };
+}
+
+export async function extractPdfText(rawBytes, options = {}) {
+  const res = await extractPdfContent(rawBytes, options);
+  return res.text;
+}
+
+export async function extractImageOcrContent(rawBytes, mimeType, options = {}) {
+  const bytes = toUint8Array(rawBytes);
+  let canvas = null;
+  let ocrSession = null;
+  try {
+    let source = { bytes, mimeType };
+    if (typeof options.ocrRecognizer !== 'function' || typeof document !== 'undefined') {
+      if (typeof document !== 'undefined') {
+        canvas = await renderImageBytesToCanvas(bytes, mimeType);
+        source = canvas;
+      }
+    }
+    options.onProgress?.({
+      phase: 'ocr',
+      page: 1,
+      ocrIndex: 1,
+      totalOcrPages: 1,
+      percent: 0,
+      message: '⏳ 正在裝置端免費辨識圖片文字…',
+    });
+
+    let rawOcr = '';
+    if (typeof options.ocrRecognizer === 'function') {
+      rawOcr = await options.ocrRecognizer(source, {
+        pageNumber: 1,
+        ocrIndex: 1,
+        totalOcrPages: 1,
+        onProgress: options.onProgress,
+        signal: options.signal,
+      });
+    } else {
+      ocrSession = await createBrowserOcrSession({ tesseractLoader: options.tesseractLoader });
+      rawOcr = await ocrSession.recognize(source, (m) => {
+        const pct = typeof m?.progress === 'number' ? Math.round(m.progress * 100) : 0;
+        const loadingLang = /loading|initializing/i.test(m?.status || '');
+        options.onProgress?.({
+          phase: 'ocr',
+          page: 1,
+          ocrIndex: 1,
+          totalOcrPages: 1,
+          percent: pct,
+          message: loadingLang
+            ? `⏳ 首次載入繁中免費 OCR 辨識引擎（${pct}%）…`
+            : `⏳ 正在裝置端免費辨識圖片文字（${pct}%）…`,
+        });
+      });
+    }
+
+    const cleaned = cleanOcrExtractedText(rawOcr);
+    if (cleaned.length < 4) {
+      throw new Error('這張圖片未能辨識出清晰的行程文字，請確認圖片字跡清楚或直接貼上文字。');
+    }
+    return {
+      text: cleaned,
+      wasOcr: true,
+      ocrPagesCount: 1,
+      totalPages: 1,
+      truncatedOcrPages: 0,
+      abortedEarly: Boolean(options.signal?.aborted),
+    };
+  } finally {
+    if (ocrSession) await ocrSession.terminate();
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
 }
 
 const DAY_HEADER_RE = /^(?:天數|第幾天|天|日|day|days|日期)$/i;
@@ -831,10 +1249,29 @@ async function readSupportedFileContent(file, options = {}) {
   let extractedText = '';
   let formatLabel = '檔案';
   let rows = null;
+  let wasOcr = false;
+  let ocrPagesCount = 0;
+  let truncatedOcrPages = 0;
+  let abortedEarly = false;
+
+  const imgMime = detectImageMime(bytes, ext);
 
   if (ext === 'pdf' || isPdfHeader(bytes)) {
-    formatLabel = 'PDF';
-    extractedText = await extractPdfText(bytes, options);
+    const pdfRes = await extractPdfContent(bytes, options);
+    extractedText = pdfRes.text;
+    wasOcr = pdfRes.wasOcr;
+    ocrPagesCount = pdfRes.ocrPagesCount;
+    truncatedOcrPages = pdfRes.truncatedOcrPages;
+    abortedEarly = pdfRes.abortedEarly;
+    formatLabel = wasOcr ? 'PDF (圖形 OCR)' : 'PDF';
+  } else if (imgMime) {
+    const imgRes = await extractImageOcrContent(bytes, imgMime, options);
+    extractedText = imgRes.text;
+    wasOcr = true;
+    ocrPagesCount = imgRes.ocrPagesCount;
+    truncatedOcrPages = imgRes.truncatedOcrPages;
+    abortedEarly = imgRes.abortedEarly;
+    formatLabel = '圖片 OCR';
   } else if (ext === 'docx') {
     if (!isZipHeader(bytes)) throw new Error('這不是有效的 Word .docx 檔案。');
     formatLabel = 'Word';
@@ -859,25 +1296,54 @@ async function readSupportedFileContent(file, options = {}) {
     formatLabel = '文字檔';
     extractedText = decodeTextBytes(bytes);
   } else {
-    throw new Error('支援的格式：PDF（.pdf）、Word（.docx）、PPT（.pptx）、Excel（.xlsx）、CSV／TSV 與文字檔（.txt）。');
+    throw new Error('支援的格式：PDF（含掃描圖形檔）、圖片（JPG/PNG/WebP）、Word（.docx）、PPT（.pptx）、Excel（.xlsx）、CSV／TSV 與文字檔（.txt）。');
   }
 
-  return { formatLabel, fileName, fallbackTitle, extractedText: String(extractedText || '').trim(), rows };
+  return {
+    formatLabel,
+    fileName,
+    fallbackTitle,
+    extractedText: String(extractedText || '').trim(),
+    rows,
+    wasOcr,
+    ocrPagesCount,
+    truncatedOcrPages,
+    abortedEarly,
+  };
 }
 
 /**
- * Extracts and parses a travel itinerary from PDF, Word (.docx), PowerPoint (.pptx),
- * Excel (.xlsx), CSV/TSV, or plain text files entirely on the user's device.
+ * Extracts and parses a travel itinerary from PDF (including scanned/hybrid image PDFs via OCR),
+ * JPG/PNG/WebP screenshots, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), CSV/TSV, or plain text
+ * entirely on the user's device.
  */
 export async function extractItineraryFromFile(file, options = {}) {
-  const { formatLabel, fileName, fallbackTitle, extractedText, rows } =
-    await readSupportedFileContent(file, options);
+  const {
+    formatLabel,
+    fileName,
+    fallbackTitle,
+    extractedText,
+    rows,
+    wasOcr,
+    ocrPagesCount,
+    truncatedOcrPages,
+    abortedEarly,
+  } = await readSupportedFileContent(file, options);
   const parsed = rows
     ? (parseTabularItineraryRows(rows, { fallbackTitle })
       || parseAgencyItineraryText(extractedText, { fallbackTitle }))
     : parseAgencyItineraryText(extractedText, { fallbackTitle });
 
-  return { parsed, extractedText, formatLabel, fileName };
+  return {
+    parsed,
+    extractedText,
+    formatLabel,
+    fileName,
+    wasOcr,
+    ocrPagesCount,
+    truncatedOcrPages,
+    abortedEarly,
+  };
 }
 
 const SPOT_TITLE_HEADER_RE = /^(?:景點|餐廳|美食|店家|地點|景點名稱|餐廳名稱|飯店名稱|住宿名稱|店家名稱|名稱|店名|飯店|住宿|項目|標題|place|spot|name|title)$/i;
@@ -981,24 +1447,22 @@ function pickCleanDocHeading(text, fallbackTitle) {
   return lines[0] || fallbackTitle || '匯入的旅遊文件';
 }
 
-/**
- * Extracts a file for the Inspiration Library:
- * - Always returns a `summarySpot` (works for ANY non-empty PDF/Word/PPT/Excel/CSV/TXT).
- * - Also extracts `candidateSpots` (up to 30) from multi-day itineraries OR Excel/CSV spot lists.
- * - Returns `itinerary` so users can jump straight into creating a trip plan when days are detected.
- */
-export async function extractFileForSpotLibrary(file, options = {}) {
-  const { formatLabel, fileName, fallbackTitle, extractedText, rows } =
-    await readSupportedFileContent(file, options);
-
-  if (!extractedText && (!rows || rows.length === 0)) {
-    throw new Error('檔案裡面沒有讀到可用的文字內容。');
-  }
-
+function buildSpotLibraryResultFromContent({
+  formatLabel,
+  fileName,
+  fallbackTitle,
+  extractedText,
+  rows = null,
+  wasOcr = false,
+  ocrPagesCount = 0,
+  truncatedOcrPages = 0,
+  abortedEarly = false,
+}) {
+  const cleanText = String(extractedText || '').trim();
   const itinerary = rows
     ? (parseTabularItineraryRows(rows, { fallbackTitle })
-      || parseAgencyItineraryText(extractedText, { fallbackTitle }))
-    : parseAgencyItineraryText(extractedText, { fallbackTitle });
+      || parseAgencyItineraryText(cleanText, { fallbackTitle }))
+    : parseAgencyItineraryText(cleanText, { fallbackTitle });
 
   let candidateSpots = [];
   if (itinerary?.ok) {
@@ -1031,14 +1495,14 @@ export async function extractFileForSpotLibrary(file, options = {}) {
     candidateSpots = parseSpotListRows(rows, { fallbackTitle });
   }
 
-  const docTitle = (itinerary?.ok ? itinerary.title : pickCleanDocHeading(extractedText, fallbackTitle)).slice(0, 120);
+  const docTitle = (itinerary?.ok ? itinerary.title : pickCleanDocHeading(cleanText, fallbackTitle)).slice(0, 120);
   const detectedDest = itinerary?.ok
     ? itinerary.destination
-    : detectDestination(`${docTitle}\n${extractedText.slice(0, 2000)}`);
+    : detectDestination(`${docTitle}\n${cleanText.slice(0, 2000)}`);
   const docDest = (detectedDest || '待分類地區').slice(0, 60);
   const docCategory = itinerary?.ok
     ? 'experience'
-    : classifyCategory(`${docTitle}\n${extractedText.slice(0, 1500)}`);
+    : classifyCategory(`${docTitle}\n${cleanText.slice(0, 1500)}`);
 
   let summary = '';
   let notes = '';
@@ -1054,9 +1518,9 @@ export async function extractFileForSpotLibrary(file, options = {}) {
     summary = `[${formatLabel}] 偵測到 ${candidateSpots.length} 筆地點清單：${candidateSpots.slice(0, 5).map((s) => s.title).join('、')}${candidateSpots.length > 5 ? '…' : ''}`.slice(0, 380);
     notes = candidateSpots.map((s) => `• ${s.title}${s.address ? `（${s.address}）` : ''}`).join('\n').slice(0, 950);
   } else {
-    const flatPreview = extractedText.replace(/\s+/g, ' ').trim();
+    const flatPreview = cleanText.replace(/\s+/g, ' ').trim();
     summary = `[${formatLabel}] ${flatPreview.slice(0, 340)}${flatPreview.length > 340 ? '…' : ''}`.slice(0, 380);
-    notes = extractedText.slice(0, 950);
+    notes = cleanText.slice(0, 950);
   }
 
   const summarySpot = {
@@ -1073,7 +1537,50 @@ export async function extractFileForSpotLibrary(file, options = {}) {
     lng: 0,
   };
 
-  return { formatLabel, fileName, extractedText, summarySpot, candidateSpots, itinerary };
+  return {
+    formatLabel,
+    fileName,
+    extractedText: cleanText,
+    summarySpot,
+    candidateSpots,
+    itinerary,
+    wasOcr,
+    ocrPagesCount,
+    truncatedOcrPages,
+    abortedEarly,
+  };
+}
+
+/**
+ * Re-parses edited OCR text into Inspiration Library summarySpot & candidateSpots instantly
+ * without re-running Tesseract OCR.
+ */
+export function reparseExtractedTextForSpotLibrary(
+  rawText,
+  { fileName = '', formatLabel = 'OCR 文字', wasOcr = true } = {},
+) {
+  return buildSpotLibraryResultFromContent({
+    formatLabel,
+    fileName,
+    fallbackTitle: cleanFileBaseName(fileName),
+    extractedText: String(rawText || ''),
+    rows: null,
+    wasOcr,
+  });
+}
+
+/**
+ * Extracts a file for the Inspiration Library:
+ * - Always returns a `summarySpot` (works for ANY non-empty PDF/image/Word/PPT/Excel/CSV/TXT).
+ * - Also extracts `candidateSpots` (up to 30) from multi-day itineraries OR Excel/CSV spot lists.
+ * - Returns `itinerary` so users can jump straight into creating a trip plan when days are detected.
+ */
+export async function extractFileForSpotLibrary(file, options = {}) {
+  const content = await readSupportedFileContent(file, options);
+  if (!content.extractedText && (!content.rows || content.rows.length === 0)) {
+    throw new Error('檔案裡面沒有讀到可用的文字內容。');
+  }
+  return buildSpotLibraryResultFromContent(content);
 }
 
 const IMPORT_TEMPLATES = {

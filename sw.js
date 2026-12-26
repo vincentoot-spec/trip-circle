@@ -1,23 +1,23 @@
-const CACHE_NAME = 'tripcircle-shell-v3-20261226a';
+const CACHE_NAME = 'tripcircle-shell-v3-20261226b';
 const PRECACHE_URLS = [
   './',
   './index.html',
   './manifest.json',
   './src/icon.svg',
-  './src/styles.css?v=20261226a',
-  './src/app.mjs?v=20261226a',
-  './src/apiClient.mjs?v=20261226a',
-  './src/securityUtils.mjs?v=20261226a',
-  './src/tripScheduler.mjs?v=20261226a',
-  './src/expenseSplitter.mjs?v=20261226a',
-  './src/tripTools.mjs?v=20261226a',
-  './src/spotImageFinder.mjs?v=20261226a',
-  './src/smartClassifier.mjs?v=20261226a',
-  './src/itineraryImporter.mjs?v=20261226a',
-  './src/fileImporter.mjs?v=20261226a',
-  './src/extensions.mjs?v=20261226a',
-  './src/retentionTools.mjs?v=20261226a',
-  './src/memoryCardCanvas.mjs?v=20261226a',
+  './src/styles.css?v=20261226b',
+  './src/app.mjs?v=20261226b',
+  './src/apiClient.mjs?v=20261226b',
+  './src/securityUtils.mjs?v=20261226b',
+  './src/tripScheduler.mjs?v=20261226b',
+  './src/expenseSplitter.mjs?v=20261226b',
+  './src/tripTools.mjs?v=20261226b',
+  './src/spotImageFinder.mjs?v=20261226b',
+  './src/smartClassifier.mjs?v=20261226b',
+  './src/itineraryImporter.mjs?v=20261226b',
+  './src/fileImporter.mjs?v=20261226b',
+  './src/extensions.mjs?v=20261226b',
+  './src/retentionTools.mjs?v=20261226b',
+  './src/memoryCardCanvas.mjs?v=20261226b',
 ];
 
 self.addEventListener('install', (event) => {

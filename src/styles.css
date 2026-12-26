@@ -1597,6 +1597,20 @@ a:hover {
   justify-content: flex-end;
 }
 
+.ocr-action-row {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ocr-edit-box {
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  background: var(--bg-canvas);
+}
+
 .template-download-row {
   display: flex;
   flex-wrap: wrap;
