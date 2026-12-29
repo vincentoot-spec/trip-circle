@@ -64,7 +64,9 @@ import {
   buildImportTemplate,
   cleanOcrExtractedText,
   extractFileForSpotLibrary,
+  extractImageOcrContent,
   extractItineraryFromFile,
+  extractPdfContent,
   parseCsvText,
   parseSpotListRows,
   parseTabularItineraryRows,
@@ -1941,4 +1943,233 @@ test('AbortSignal stops multi-page scanned PDF OCR early and preserves completed
   assert.equal(res.ocrPagesCount, 2);
   assert.equal(res.parsed.ok, true);
   assert.equal(res.parsed.daysCount, 2);
+});
+
+test('extractPdfContent passes isEvalSupported: false, cleans up pages, and destroys loadingTask on success and error', async () => {
+  const fakePdfBytes = Buffer.from('%PDF-1.7\n%lifecycle', 'utf8');
+  let capturedParams = null;
+  let destroyCalls = 0;
+  const cleanedPages = [];
+
+  const res = await extractPdfContent(fakePdfBytes, {
+    pdfjsLoader: async () => ({
+      getDocument: (params) => {
+        capturedParams = params;
+        return {
+          promise: Promise.resolve({
+            numPages: 2,
+            getPage: async (pageNum) => ({
+              cleanup: () => cleanedPages.push(pageNum),
+              getTextContent: async () => ({
+                items: pageNum === 1
+                  ? [{ str: '第1天 台北車站出發 → 京都清水寺 → 二年坂老街散步 → 晚餐湯豆腐料理', transform: [1, 0, 0, 1, 40, 760] }]
+                  : [],
+              }),
+            }),
+          }),
+          destroy: async () => { destroyCalls += 1; },
+        };
+      },
+    }),
+    ocrRecognizer: async () => '第2天 嵐山渡月橋 → 金閣寺 → 京都車站',
+  });
+
+  assert.equal(capturedParams.isEvalSupported, false);
+  assert.equal(res.wasOcr, true);
+  assert.equal(destroyCalls, 1);
+  assert.deepEqual(cleanedPages.sort((a, b) => a - b), [1, 2]);
+
+  let errorDestroyCalls = 0;
+  const errorCleaned = [];
+  await assert.rejects(
+    () => extractPdfContent(fakePdfBytes, {
+      pdfjsLoader: async () => ({
+        getDocument: () => ({
+          promise: Promise.resolve({
+            numPages: 1,
+            getPage: async () => ({
+              cleanup: () => errorCleaned.push(1),
+              getTextContent: async () => ({ items: [] }),
+            }),
+          }),
+          destroy: async () => { errorDestroyCalls += 1; },
+        }),
+      }),
+    }),
+    /掃描圖片型 PDF/,
+  );
+  assert.equal(errorDestroyCalls, 1);
+  assert.deepEqual(errorCleaned, [1]);
+});
+
+test('extractPdfContent handles PasswordException immediately and reconstructPdfPageLines adapts to large headers and vertical CJK', async () => {
+  const fakePdfBytes = Buffer.from('%PDF-1.7\n%encrypted', 'utf8');
+  let loaderCalls = 0;
+  let destroyCalls = 0;
+
+  await assert.rejects(
+    () => extractPdfContent(fakePdfBytes, {
+      pdfjsLoader: async () => {
+        loaderCalls += 1;
+        return {
+          getDocument: () => ({
+            promise: Promise.reject(Object.assign(new Error('No password given'), { name: 'PasswordException' })),
+            destroy: async () => { destroyCalls += 1; },
+          }),
+        };
+      },
+    }),
+    /受密碼保護/,
+  );
+  assert.equal(loaderCalls, 1);
+  assert.equal(destroyCalls, 1);
+
+  // Large-font header (height: 24 -> adaptive tolerance ~10.8pt) keeps items 7pt apart on one line
+  const headerLines = reconstructPdfPageLines([
+    { str: '京都賞楓', height: 24, transform: [24, 0, 0, 24, 40, 700] },
+    { str: '五日遊', height: 24, transform: [24, 0, 0, 24, 140, 707] },
+    { str: 'Day 1: 清水寺', height: 12, transform: [12, 0, 0, 12, 40, 650] },
+  ]);
+  assert.deepEqual(headerLines, ['京都賞楓五日遊', 'Day 1: 清水寺']);
+
+  // Predominantly vertical CJK (dir: 'ttb') groups by X column right-to-left, parts top-to-bottom
+  const verticalLines = reconstructPdfPageLines([
+    { str: '清水寺', dir: 'ttb', height: 12, transform: [12, 0, 0, 12, 200, 650] },
+    { str: '第一天', dir: 'ttb', height: 12, transform: [12, 0, 0, 12, 200, 720] },
+    { str: '金閣寺', dir: 'ttb', height: 12, transform: [12, 0, 0, 12, 160, 650] },
+    { str: '第二天', dir: 'ttb', height: 12, transform: [12, 0, 0, 12, 160, 720] },
+  ]);
+  assert.deepEqual(verticalLines, ['第一天清水寺', '第二天金閣寺']);
+});
+
+test('AbortSignal cancels mid-page PDF renderTask and terminates hanging Tesseract worker while keeping completed pages', async () => {
+  const fakePdfBytes = Buffer.from('%PDF-1.7\n%midabort', 'utf8');
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        fillStyle: '',
+        fillRect: () => {},
+        getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+        putImageData: () => {},
+      }),
+    }),
+  };
+
+  try {
+    // 1. Abort during page.render() cancels renderTask immediately
+    const renderAc = new AbortController();
+    let renderCanceled = false;
+    let destroyCalls = 0;
+
+    await assert.rejects(
+      () => extractPdfContent(fakePdfBytes, {
+        signal: renderAc.signal,
+        pdfjsLoader: async () => ({
+          getDocument: () => ({
+            promise: Promise.resolve({
+              numPages: 1,
+              getPage: async () => ({
+                getTextContent: async () => ({ items: [] }),
+                getViewport: () => ({ width: 800, height: 1000 }),
+                render: () => {
+                  let rejectRender;
+                  const promise = new Promise((_, rej) => { rejectRender = rej; });
+                  setTimeout(() => renderAc.abort(), 10);
+                  return {
+                    promise,
+                    cancel: () => {
+                      renderCanceled = true;
+                      rejectRender(Object.assign(new Error('Cancelled'), { name: 'RenderingCancelledException' }));
+                    },
+                  };
+                },
+              }),
+            }),
+            destroy: async () => { destroyCalls += 1; },
+          }),
+        }),
+        tesseractLoader: async () => ({
+          createWorker: async () => ({
+            recognize: async () => ({ data: { text: '' } }),
+            terminate: async () => {},
+          }),
+        }),
+      }),
+      /尚未完成任何頁面/,
+    );
+    assert.equal(renderCanceled, true);
+    assert.equal(destroyCalls, 1);
+
+    // 2. Abort during worker.recognize() on page 2 calls worker.terminate() and preserves page 1 text
+    const ocrAc = new AbortController();
+    let terminateCalls = 0;
+    let callCount = 0;
+    let destroyCalls2 = 0;
+
+    const res = await extractPdfContent(fakePdfBytes, {
+      signal: ocrAc.signal,
+      pdfjsLoader: async () => ({
+        getDocument: () => ({
+          promise: Promise.resolve({
+            numPages: 2,
+            getPage: async () => ({
+              getTextContent: async () => ({ items: [] }),
+              getViewport: () => ({ width: 800, height: 1000 }),
+              render: () => ({ promise: Promise.resolve(), cancel: () => {} }),
+            }),
+          }),
+          destroy: async () => { destroyCalls2 += 1; },
+        }),
+      }),
+      tesseractLoader: async () => ({
+        createWorker: async () => ({
+          recognize: async () => {
+            callCount += 1;
+            if (callCount === 1) {
+              return { data: { text: '第1天 台北 → 京都清水寺 → 二年坂老街' } };
+            }
+            setTimeout(() => ocrAc.abort(), 10);
+            return new Promise(() => {}); // Hangs until terminated
+          },
+          terminate: async () => { terminateCalls += 1; },
+        }),
+      }),
+    });
+
+    assert.equal(terminateCalls, 1);
+    assert.equal(destroyCalls2, 1);
+    assert.equal(res.abortedEarly, true);
+    assert.equal(res.ocrPagesCount, 1);
+    assert.ok(res.text.includes('清水寺'));
+  } finally {
+    if (prevDocument === undefined) {
+      delete globalThis.document;
+    } else {
+      globalThis.document = prevDocument;
+    }
+  }
+});
+
+test('extractImageOcrContent propagates Tesseract errorHandler errors promptly and terminates worker', async () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+  let terminateCalls = 0;
+
+  await assert.rejects(
+    () => extractImageOcrContent(pngBytes, 'image/png', {
+      tesseractLoader: async () => ({
+        createWorker: async (_langs, _oem, opts) => ({
+          recognize: async () => {
+            setTimeout(() => opts?.errorHandler?.(new Error('WASM OOM')), 10);
+            return new Promise(() => {});
+          },
+          terminate: async () => { terminateCalls += 1; },
+        }),
+      }),
+    }),
+    /WASM OOM/,
+  );
+  assert.equal(terminateCalls, 1);
 });

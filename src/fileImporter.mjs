@@ -17,9 +17,19 @@ const PDFJS_BASES = [
 const MAX_OCR_PDF_PAGES = 15;
 const MIN_NATIVE_PAGE_CHARS = 25;
 const TESSERACT_VERSION = '5.1.1';
-const TESSERACT_URLS = [
-  `https://cdn.jsdelivr.net/npm/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.esm.min.js`,
-  `https://unpkg.com/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.esm.min.js`,
+const TESSERACT_CORE_VERSION = '5.1.1';
+const TESSERACT_CDNS = [
+  {
+    esmUrl: `https://cdn.jsdelivr.net/npm/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.esm.min.js`,
+    workerPath: `https://cdn.jsdelivr.net/npm/tesseract.js@${TESSERACT_VERSION}/dist/worker.min.js`,
+    corePath: `https://cdn.jsdelivr.net/npm/tesseract.js-core@${TESSERACT_CORE_VERSION}`,
+  },
+  {
+    esmUrl: `https://unpkg.com/tesseract.js@${TESSERACT_VERSION}/dist/tesseract.esm.min.js`,
+    workerPath: `https://unpkg.com/tesseract.js@${TESSERACT_VERSION}/dist/worker.min.js`,
+    corePath: `https://unpkg.com/tesseract.js-core@${TESSERACT_CORE_VERSION}`,
+    langPath: 'https://tessdata.projectnaptha.com/4.0.0',
+  },
 ];
 
 const XML_ENTITIES = {
@@ -468,11 +478,13 @@ export function parseCsvText(rawText, delimiter = ',') {
 
 /**
  * Reconstructs readable lines from pdf.js textContent items by grouping
- * items that share the same baseline Y coordinate (within 3.5pt).
+ * items that share the same baseline (adaptive to font height, min 3.5pt),
+ * and supports predominantly vertical (ttb) CJK pages ordered right-to-left.
  */
 export function reconstructPdfPageLines(items) {
   if (!Array.isArray(items) || items.length === 0) return [];
-  const buckets = [];
+  const parsedItems = [];
+  let verticalCount = 0;
 
   for (const item of items) {
     const str = String(item?.str || '').replace(/\s+/g, ' ');
@@ -480,18 +492,34 @@ export function reconstructPdfPageLines(items) {
     const tr = Array.isArray(item?.transform) ? item.transform : [1, 0, 0, 1, 0, 0];
     const x = Number(tr[4]) || 0;
     const y = Number(tr[5]) || 0;
-
-    let bucket = buckets.find((b) => Math.abs(b.y - y) <= 3.5);
-    if (!bucket) {
-      bucket = { y, parts: [] };
-      buckets.push(bucket);
-    }
-    bucket.parts.push({ x, str });
+    const fontHeight = Math.abs(Number(item?.height) || Number(tr[3]) || Number(tr[0]) || 0);
+    const tol = Math.max(3.5, Math.min(12, fontHeight * 0.45));
+    if (item?.dir === 'ttb') verticalCount += 1;
+    parsedItems.push({ str, x, y, tol });
   }
 
-  buckets.sort((a, b) => b.y - a.y);
+  if (parsedItems.length === 0) return [];
+  const isVertical = verticalCount > parsedItems.length / 2;
+  const buckets = [];
+
+  for (const part of parsedItems) {
+    const coord = isVertical ? part.x : part.y;
+    const pos = isVertical ? part.y : part.x;
+    let bucket = buckets.find((b) => Math.abs(b.coord - coord) <= Math.max(b.tol, part.tol));
+    if (!bucket) {
+      bucket = { coord, tol: part.tol, parts: [] };
+      buckets.push(bucket);
+    } else if (part.tol > bucket.tol) {
+      bucket.tol = part.tol;
+    }
+    bucket.parts.push({ pos, str: part.str });
+  }
+
+  // Horizontal: top-to-bottom (descending Y); Vertical CJK: right-to-left (descending X)
+  buckets.sort((a, b) => b.coord - a.coord);
   return buckets.map((bucket) => {
-    bucket.parts.sort((a, b) => a.x - b.x);
+    // Horizontal: left-to-right (ascending X); Vertical CJK: top-to-bottom (descending Y)
+    bucket.parts.sort((a, b) => (isVertical ? b.pos - a.pos : a.pos - b.pos));
     let line = '';
     for (const part of bucket.parts) {
       if (!line) {
@@ -511,10 +539,53 @@ export function reconstructPdfPageLines(items) {
   }).filter(Boolean);
 }
 
-async function defaultPdfjsLoader() {
-  let lastErr = null;
-  for (const base of PDFJS_BASES) {
-    try {
+function createAbortError(message = '已依使用者指示停止辨識') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(err, signal) {
+  return Boolean(
+    signal?.aborted
+    || err?.name === 'AbortError'
+    || err?.name === 'RenderingCancelledException',
+  );
+}
+
+function isPdfPasswordError(err) {
+  return Boolean(
+    err?.name === 'PasswordException'
+    || /PasswordException|No password given|Incorrect Password/i.test(String(err?.message || '')),
+  );
+}
+
+function safeCleanupPdfPage(page) {
+  if (typeof page?.cleanup !== 'function') return;
+  try {
+    page.cleanup();
+  } catch {
+    // Ignore page cleanup errors
+  }
+}
+
+async function safeDestroyPdf(loadingTask, pdf) {
+  try {
+    if (typeof loadingTask?.destroy === 'function') {
+      await loadingTask.destroy();
+    } else if (typeof pdf?.destroy === 'function') {
+      await pdf.destroy();
+    }
+  } catch {
+    // Ignore destroy errors
+  }
+}
+
+async function openPdfDocumentWithFallback(bytes, options = {}) {
+  const hasCustomLoader = typeof options.pdfjsLoader === 'function';
+  const candidates = hasCustomLoader
+    ? [options.pdfjsLoader]
+    : PDFJS_BASES.map((base) => async () => {
       const mod = await import(`${base}/build/pdf.min.mjs`);
       if (mod?.GlobalWorkerOptions) {
         mod.GlobalWorkerOptions.workerSrc = `${base}/build/pdf.worker.min.mjs`;
@@ -524,12 +595,49 @@ async function defaultPdfjsLoader() {
         cMapUrl: `${base}/cmaps/`,
         standardFontDataUrl: `${base}/standard_fonts/`,
       };
+    });
+
+  let lastErr = null;
+  for (const loadCandidate of candidates) {
+    let loadingTask = null;
+    try {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      const loaded = await loadCandidate();
+      const pdfjs = loaded?.pdfjs || loaded;
+      if (typeof pdfjs?.getDocument !== 'function') {
+        throw new Error('PDF 解析元件初始化失敗，請改貼文字。');
+      }
+      loadingTask = pdfjs.getDocument({
+        // Slice buffer when multiple CDN candidates exist so Worker transfer cannot detach bytes for retry
+        data: candidates.length > 1 ? bytes.slice() : bytes,
+        isEvalSupported: false,
+        ...(loaded?.cMapUrl ? { cMapUrl: loaded.cMapUrl, cMapPacked: true } : {}),
+        ...(loaded?.standardFontDataUrl ? { standardFontDataUrl: loaded.standardFontDataUrl } : {}),
+      });
+      const pdf = await loadingTask.promise;
+      return { loadingTask, pdf };
     } catch (err) {
+      await safeDestroyPdf(loadingTask, null);
+      if (isAbortError(err, options.signal)) {
+        throw createAbortError();
+      }
+      if (isPdfPasswordError(err)) {
+        throw new Error(
+          '這份 PDF 受密碼保護，請先移除密碼或列印成無密碼 PDF，或直接複製文字貼到「方式 C」。',
+          { cause: err },
+        );
+      }
+      if (err?.name === 'InvalidPDFException' || hasCustomLoader) {
+        throw err;
+      }
       lastErr = err;
     }
   }
   throw new Error(
     `無法載入免費 PDF 解析元件（可能網路阻擋 CDN），請改用複製 PDF 文字貼到「方式 C」。${lastErr?.message ? ` (${lastErr.message})` : ''}`,
+    { cause: lastErr },
   );
 }
 
@@ -614,7 +722,10 @@ function preprocessCanvasForOcr(canvas, ctx) {
   }
 }
 
-async function renderPdfPageToCanvas(page) {
+async function renderPdfPageToCanvas(page, signal) {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   if (typeof document === 'undefined' || typeof page?.getViewport !== 'function' || typeof page?.render !== 'function') {
     throw new Error('目前環境不支援將 PDF 圖形頁繪製至畫布進行辨識。');
   }
@@ -628,7 +739,31 @@ async function renderPdfPageToCanvas(page) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  await page.render({ canvasContext: ctx, viewport }).promise;
+
+  const renderTask = page.render({ canvasContext: ctx, viewport });
+  const onAbort = () => {
+    try {
+      renderTask?.cancel?.();
+    } catch {
+      // Ignore render cancel errors
+    }
+  };
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+  try {
+    await renderTask.promise;
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+  } catch (err) {
+    canvas.width = 0;
+    canvas.height = 0;
+    if (isAbortError(err, signal)) {
+      throw createAbortError();
+    }
+    throw err;
+  } finally {
+    signal?.removeEventListener?.('abort', onAbort);
+  }
   preprocessCanvasForOcr(canvas, ctx);
   return canvas;
 }
@@ -674,45 +809,148 @@ async function renderImageBytesToCanvas(rawBytes, mimeType) {
   }
 }
 
-async function defaultTesseractLoader() {
+async function createBrowserOcrSession({ tesseractLoader, langs = 'chi_tra+eng', signal } = {}) {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+  const hasCustomLoader = typeof tesseractLoader === 'function';
+  const candidates = hasCustomLoader
+    ? [{ load: tesseractLoader, workerOptions: {} }]
+    : TESSERACT_CDNS.map((cdn) => ({
+      load: async () => import(cdn.esmUrl),
+      workerOptions: {
+        workerPath: cdn.workerPath,
+        corePath: cdn.corePath,
+        ...(cdn.langPath ? { langPath: cdn.langPath } : {}),
+      },
+    }));
+
   let lastErr = null;
-  for (const url of TESSERACT_URLS) {
+  let worker = null;
+  let currentLogger = null;
+  let activeReject = null;
+  let fatalWorkerError = null;
+  let terminated = false;
+
+  const errorHandler = (err) => {
+    if (terminated) return;
+    const wrapped = err instanceof Error ? err : new Error(String(err || 'OCR 辨識引擎執行失敗'));
+    fatalWorkerError = wrapped;
+    if (activeReject) activeReject(wrapped);
+  };
+
+  for (const candidate of candidates) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    let initAbortListener = null;
     try {
-      const mod = await import(url);
-      if (typeof mod?.createWorker === 'function') return mod;
-      if (typeof mod?.default?.createWorker === 'function') return mod.default;
+      const loaded = await candidate.load();
+      const tess = loaded?.tesseract || loaded?.default || loaded;
+      const createWorker = tess?.createWorker;
+      if (typeof createWorker !== 'function') {
+        throw new Error('免費 OCR 元件初始化失敗，請改貼文字。');
+      }
+      const workerOpts = {
+        ...(loaded?.workerOptions || candidate.workerOptions || {}),
+        logger: (msg) => {
+          if (currentLogger) currentLogger(msg);
+        },
+        errorHandler,
+      };
+      fatalWorkerError = null;
+      const workerPromise = Promise.resolve().then(() => createWorker(langs, 1, workerOpts));
+      workerPromise.catch(() => {});
+      const abortInitPromise = new Promise((_, reject) => {
+        activeReject = reject;
+        initAbortListener = () => {
+          terminated = true;
+          workerPromise.then((w) => w?.terminate?.()).catch(() => {});
+          reject(createAbortError());
+        };
+        signal?.addEventListener?.('abort', initAbortListener, { once: true });
+      });
+      if (signal?.aborted) {
+        initAbortListener();
+      }
+      try {
+        worker = await Promise.race([workerPromise, abortInitPromise]);
+      } finally {
+        activeReject = null;
+        if (initAbortListener) {
+          signal?.removeEventListener?.('abort', initAbortListener);
+        }
+      }
+      if (signal?.aborted) {
+        terminated = true;
+        try { await worker?.terminate?.(); } catch { /* Ignore */ }
+        throw createAbortError();
+      }
+      break;
     } catch (err) {
+      if (worker) {
+        try { await worker.terminate(); } catch { /* Ignore */ }
+        worker = null;
+      }
+      if (isAbortError(err, signal)) {
+        throw createAbortError();
+      }
+      if (hasCustomLoader) {
+        throw err;
+      }
       lastErr = err;
     }
   }
-  throw new Error(
-    `無法載入免費 OCR 辨識元件（可能網路阻擋 CDN）。免費替代方案：上傳到 Google 雲端硬碟 ➔ 按右鍵「以 Google 文件開啟」自動轉文字，再貼到下方「方式 C」。${lastErr?.message ? ` (${lastErr.message})` : ''}`,
-  );
-}
 
-async function createBrowserOcrSession({ tesseractLoader = defaultTesseractLoader, langs = 'chi_tra+eng' } = {}) {
-  const tess = await tesseractLoader();
-  const createWorker = tess?.createWorker;
-  if (typeof createWorker !== 'function') {
-    throw new Error('免費 OCR 元件初始化失敗，請改貼文字。');
+  if (!worker) {
+    throw new Error(
+      `無法載入免費 OCR 辨識元件（可能網路阻擋 CDN）。免費替代方案：上傳到 Google 雲端硬碟 ➔ 按右鍵「以 Google 文件開啟」自動轉文字，再貼到下方「方式 C」。${lastErr?.message ? ` (${lastErr.message})` : ''}`,
+      { cause: lastErr },
+    );
   }
-  let currentLogger = null;
-  const worker = await createWorker(langs, 1, {
-    logger: (msg) => {
-      if (currentLogger) currentLogger(msg);
-    },
-  });
+
   return {
-    async recognize(imageSource, onLogger) {
+    async recognize(imageSource, onLogger, recognizeSignal = signal) {
+      if (recognizeSignal?.aborted) {
+        throw createAbortError();
+      }
+      if (fatalWorkerError) {
+        throw fatalWorkerError;
+      }
       currentLogger = typeof onLogger === 'function' ? onLogger : null;
+      let onAbort = null;
       try {
-        const res = await worker.recognize(imageSource);
+        const recognizePromise = Promise.resolve().then(() => worker.recognize(imageSource));
+        // Prevent unhandled rejection if worker.terminate() or errorHandler wins the race
+        recognizePromise.catch(() => {});
+        const interruptPromise = new Promise((_, reject) => {
+          activeReject = reject;
+          onAbort = () => {
+            terminated = true;
+            Promise.resolve().then(() => worker.terminate()).catch(() => {});
+            reject(createAbortError());
+          };
+          recognizeSignal?.addEventListener?.('abort', onAbort, { once: true });
+        });
+        const res = await Promise.race([recognizePromise, interruptPromise]);
+        if (recognizeSignal?.aborted) {
+          throw createAbortError();
+        }
+        if (fatalWorkerError) {
+          throw fatalWorkerError;
+        }
         return String(res?.data?.text || '');
       } finally {
         currentLogger = null;
+        activeReject = null;
+        if (onAbort) {
+          recognizeSignal?.removeEventListener?.('abort', onAbort);
+        }
       }
     },
     async terminate() {
+      if (terminated) return;
+      terminated = true;
       try {
         await worker.terminate();
       } catch {
@@ -727,152 +965,176 @@ export async function extractPdfContent(rawBytes, options = {}) {
   if (!isPdfHeader(bytes)) {
     throw new Error('這不是有效的 PDF 檔案（缺少 %PDF- 檔頭）。');
   }
-  const loader = options.pdfjsLoader || defaultPdfjsLoader;
-  const loaded = await loader();
-  const pdfjs = loaded?.pdfjs || loaded;
-  if (typeof pdfjs?.getDocument !== 'function') {
-    throw new Error('PDF 解析元件初始化失敗，請改貼文字。');
-  }
-
-  const loadingTask = pdfjs.getDocument({
-    data: bytes,
-    ...(loaded?.cMapUrl ? { cMapUrl: loaded.cMapUrl, cMapPacked: true } : {}),
-    ...(loaded?.standardFontDataUrl ? { standardFontDataUrl: loaded.standardFontDataUrl } : {}),
-  });
-  const pdf = await loadingTask.promise;
-  const pageCount = Math.min(Number(pdf?.numPages) || 0, MAX_PDF_PAGES);
+  const { loadingTask, pdf } = await openPdfDocumentWithFallback(bytes, options);
   const pageEntries = [];
 
-  for (let p = 1; p <= pageCount; p += 1) {
-    const page = await pdf.getPage(p);
-    const content = await page.getTextContent();
-    const lines = reconstructPdfPageLines(content?.items || []);
-    const nativeText = lines.join('\n').trim();
-    pageEntries.push({
-      pageNumber: p,
-      page,
-      nativeText,
-      ocrText: '',
-      needsOcr: nativeText.replace(/\s+/g, '').length < MIN_NATIVE_PAGE_CHARS,
-    });
-  }
+  try {
+    const pageCount = Math.min(Number(pdf?.numPages) || 0, MAX_PDF_PAGES);
 
-  const enableOcr = options.enableOcr !== false;
-  const ocrTargets = pageEntries.filter((e) => e.needsOcr);
-  const canRunOcr = enableOcr && (
-    typeof options.ocrRecognizer === 'function'
-    || (typeof document !== 'undefined' && ocrTargets.some((e) => typeof e.page?.render === 'function'))
-  );
-
-  let ocrPagesCount = 0;
-  let truncatedOcrPages = 0;
-  let abortedEarly = false;
-
-  if (ocrTargets.length > 0 && canRunOcr) {
-    const maxOcrPages = Math.max(1, Number(options.maxOcrPages) || MAX_OCR_PDF_PAGES);
-    const targetsToRun = ocrTargets.slice(0, maxOcrPages);
-    truncatedOcrPages = Math.max(0, ocrTargets.length - targetsToRun.length);
-
-    let ocrSession = null;
-    try {
-      for (let idx = 0; idx < targetsToRun.length; idx += 1) {
-        if (options.signal?.aborted) {
-          abortedEarly = true;
-          break;
-        }
-        const entry = targetsToRun[idx];
-        options.onProgress?.({
-          phase: 'ocr',
-          page: entry.pageNumber,
-          ocrIndex: idx + 1,
-          totalOcrPages: targetsToRun.length,
-          percent: 0,
-          message: `⏳ 偵測到圖形頁，正在裝置端免費辨識文字（第 ${idx + 1} / ${targetsToRun.length} 頁）…`,
-        });
-
-        let canvas = null;
-        try {
-          let source = entry.page;
-          if (typeof options.ocrRecognizer !== 'function' || (typeof document !== 'undefined' && typeof entry.page?.render === 'function')) {
-            canvas = await renderPdfPageToCanvas(entry.page);
-            source = canvas;
-          }
-
-          let rawOcr = '';
-          if (typeof options.ocrRecognizer === 'function') {
-            rawOcr = await options.ocrRecognizer(source, {
-              pageNumber: entry.pageNumber,
-              ocrIndex: idx + 1,
-              totalOcrPages: targetsToRun.length,
-              onProgress: options.onProgress,
-              signal: options.signal,
-            });
-          } else {
-            if (!ocrSession) {
-              options.onProgress?.({
-                phase: 'ocr',
-                page: entry.pageNumber,
-                ocrIndex: idx + 1,
-                totalOcrPages: targetsToRun.length,
-                percent: 0,
-                message: '⏳ 首次載入繁中免費 OCR 辨識引擎（瀏覽器會自動快取）…',
-              });
-              ocrSession = await createBrowserOcrSession({ tesseractLoader: options.tesseractLoader });
-            }
-            rawOcr = await ocrSession.recognize(source, (m) => {
-              const pct = typeof m?.progress === 'number' ? Math.round(m.progress * 100) : 0;
-              const loadingLang = /loading|initializing/i.test(m?.status || '');
-              options.onProgress?.({
-                phase: 'ocr',
-                page: entry.pageNumber,
-                ocrIndex: idx + 1,
-                totalOcrPages: targetsToRun.length,
-                percent: pct,
-                message: loadingLang
-                  ? `⏳ 首次載入繁中免費 OCR 辨識引擎（${pct}%）…`
-                  : `⏳ 正在辨識圖形 PDF 文字（第 ${idx + 1} / ${targetsToRun.length} 頁 · ${pct}%）…`,
-              });
-            });
-          }
-
-          entry.ocrText = cleanOcrExtractedText(rawOcr);
-          ocrPagesCount += 1;
-        } finally {
-          if (canvas) {
-            canvas.width = 0;
-            canvas.height = 0;
-          }
-        }
-
-        if (options.signal?.aborted) {
-          abortedEarly = true;
-          break;
-        }
+    for (let p = 1; p <= pageCount; p += 1) {
+      const page = await pdf.getPage(p);
+      const content = await page.getTextContent();
+      const lines = reconstructPdfPageLines(content?.items || []);
+      const nativeText = lines.join('\n').trim();
+      const needsOcr = nativeText.replace(/\s+/g, '').length < MIN_NATIVE_PAGE_CHARS;
+      if (!needsOcr) {
+        safeCleanupPdfPage(page);
       }
-    } finally {
-      if (ocrSession) await ocrSession.terminate();
+      pageEntries.push({
+        pageNumber: p,
+        page: needsOcr ? page : null,
+        nativeText,
+        ocrText: '',
+        needsOcr,
+      });
     }
-  }
 
-  const fullText = pageEntries
-    .map((e) => e.ocrText || e.nativeText)
-    .filter(Boolean)
-    .join('\n\n')
-    .trim();
-
-  if (pageCount > 0 && (fullText.length < 20 || (fullText.length < 40 && ocrPagesCount === 0))) {
-    throw new Error(
-      '這份 PDF 看起來是「掃描圖片型 PDF」，目前無法抽取出足夠文字。免費解法：上傳到 Google 雲端硬碟 ➔ 按右鍵「以 Google 文件開啟」會自動辨識文字，再把文字貼到下方「方式 C」即可一鍵解析！',
+    const enableOcr = options.enableOcr !== false;
+    const ocrTargets = pageEntries.filter((e) => e.needsOcr);
+    const canRunOcr = enableOcr && (
+      typeof options.ocrRecognizer === 'function'
+      || (typeof document !== 'undefined' && ocrTargets.some((e) => typeof e.page?.render === 'function'))
     );
+
+    let ocrPagesCount = 0;
+    let truncatedOcrPages = 0;
+    let abortedEarly = false;
+
+    if (ocrTargets.length > 0 && canRunOcr) {
+      const maxOcrPages = Math.max(1, Number(options.maxOcrPages) || MAX_OCR_PDF_PAGES);
+      const targetsToRun = ocrTargets.slice(0, maxOcrPages);
+      truncatedOcrPages = Math.max(0, ocrTargets.length - targetsToRun.length);
+      for (const skipped of ocrTargets.slice(maxOcrPages)) {
+        safeCleanupPdfPage(skipped.page);
+        skipped.page = null;
+      }
+
+      let ocrSession = null;
+      try {
+        for (let idx = 0; idx < targetsToRun.length; idx += 1) {
+          if (options.signal?.aborted) {
+            abortedEarly = true;
+            break;
+          }
+          const entry = targetsToRun[idx];
+          options.onProgress?.({
+            phase: 'ocr',
+            page: entry.pageNumber,
+            ocrIndex: idx + 1,
+            totalOcrPages: targetsToRun.length,
+            percent: 0,
+            message: `⏳ 偵測到圖形頁，正在裝置端免費辨識文字（第 ${idx + 1} / ${targetsToRun.length} 頁）…`,
+          });
+
+          let canvas = null;
+          try {
+            let source = entry.page;
+            if (typeof options.ocrRecognizer !== 'function' || (typeof document !== 'undefined' && typeof entry.page?.render === 'function')) {
+              canvas = await renderPdfPageToCanvas(entry.page, options.signal);
+              source = canvas;
+            }
+
+            let rawOcr = '';
+            if (typeof options.ocrRecognizer === 'function') {
+              rawOcr = await options.ocrRecognizer(source, {
+                pageNumber: entry.pageNumber,
+                ocrIndex: idx + 1,
+                totalOcrPages: targetsToRun.length,
+                onProgress: options.onProgress,
+                signal: options.signal,
+              });
+            } else {
+              if (!ocrSession) {
+                options.onProgress?.({
+                  phase: 'ocr',
+                  page: entry.pageNumber,
+                  ocrIndex: idx + 1,
+                  totalOcrPages: targetsToRun.length,
+                  percent: 0,
+                  message: '⏳ 首次載入繁中免費 OCR 辨識引擎（瀏覽器會自動快取）…',
+                });
+                ocrSession = await createBrowserOcrSession({
+                  tesseractLoader: options.tesseractLoader,
+                  signal: options.signal,
+                });
+              }
+              rawOcr = await ocrSession.recognize(source, (m) => {
+                const pct = typeof m?.progress === 'number' ? Math.round(m.progress * 100) : 0;
+                const loadingLang = /loading|initializing/i.test(m?.status || '');
+                options.onProgress?.({
+                  phase: 'ocr',
+                  page: entry.pageNumber,
+                  ocrIndex: idx + 1,
+                  totalOcrPages: targetsToRun.length,
+                  percent: pct,
+                  message: loadingLang
+                    ? `⏳ 首次載入繁中免費 OCR 辨識引擎（${pct}%）…`
+                    : `⏳ 正在辨識圖形 PDF 文字（第 ${idx + 1} / ${targetsToRun.length} 頁 · ${pct}%）…`,
+                });
+              }, options.signal);
+            }
+
+            entry.ocrText = cleanOcrExtractedText(rawOcr);
+            ocrPagesCount += 1;
+          } catch (err) {
+            if (isAbortError(err, options.signal)) {
+              abortedEarly = true;
+              break;
+            }
+            throw err;
+          } finally {
+            if (canvas) {
+              canvas.width = 0;
+              canvas.height = 0;
+            }
+            safeCleanupPdfPage(entry.page);
+            entry.page = null;
+          }
+
+          if (options.signal?.aborted) {
+            abortedEarly = true;
+            break;
+          }
+        }
+      } finally {
+        if (ocrSession) await ocrSession.terminate();
+      }
+    } else {
+      for (const entry of ocrTargets) {
+        safeCleanupPdfPage(entry.page);
+        entry.page = null;
+      }
+    }
+
+    const fullText = pageEntries
+      .map((e) => e.ocrText || e.nativeText)
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+
+    if (abortedEarly && fullText.length === 0) {
+      throw new Error('已依您的指示停止辨識（尚未完成任何頁面）。');
+    }
+    if (!abortedEarly && pageCount > 0 && (fullText.length < 20 || (fullText.length < 40 && ocrPagesCount === 0))) {
+      throw new Error(
+        '這份 PDF 看起來是「掃描圖片型 PDF」，目前無法抽取出足夠文字。免費解法：上傳到 Google 雲端硬碟 ➔ 按右鍵「以 Google 文件開啟」會自動辨識文字，再把文字貼到下方「方式 C」即可一鍵解析！',
+      );
+    }
+    return {
+      text: fullText,
+      wasOcr: ocrPagesCount > 0,
+      ocrPagesCount,
+      totalPages: pageCount,
+      truncatedOcrPages,
+      abortedEarly,
+    };
+  } finally {
+    for (const entry of pageEntries) {
+      safeCleanupPdfPage(entry.page);
+      entry.page = null;
+    }
+    await safeDestroyPdf(loadingTask, pdf);
   }
-  return {
-    text: fullText,
-    wasOcr: ocrPagesCount > 0,
-    ocrPagesCount,
-    totalPages: pageCount,
-    truncatedOcrPages,
-    abortedEarly,
-  };
 }
 
 export async function extractPdfText(rawBytes, options = {}) {
@@ -881,6 +1143,9 @@ export async function extractPdfText(rawBytes, options = {}) {
 }
 
 export async function extractImageOcrContent(rawBytes, mimeType, options = {}) {
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
   const bytes = toUint8Array(rawBytes);
   let canvas = null;
   let ocrSession = null;
@@ -911,7 +1176,10 @@ export async function extractImageOcrContent(rawBytes, mimeType, options = {}) {
         signal: options.signal,
       });
     } else {
-      ocrSession = await createBrowserOcrSession({ tesseractLoader: options.tesseractLoader });
+      ocrSession = await createBrowserOcrSession({
+        tesseractLoader: options.tesseractLoader,
+        signal: options.signal,
+      });
       rawOcr = await ocrSession.recognize(source, (m) => {
         const pct = typeof m?.progress === 'number' ? Math.round(m.progress * 100) : 0;
         const loadingLang = /loading|initializing/i.test(m?.status || '');
@@ -925,7 +1193,7 @@ export async function extractImageOcrContent(rawBytes, mimeType, options = {}) {
             ? `⏳ 首次載入繁中免費 OCR 辨識引擎（${pct}%）…`
             : `⏳ 正在裝置端免費辨識圖片文字（${pct}%）…`,
         });
-      });
+      }, options.signal);
     }
 
     const cleaned = cleanOcrExtractedText(rawOcr);
@@ -940,6 +1208,11 @@ export async function extractImageOcrContent(rawBytes, mimeType, options = {}) {
       truncatedOcrPages: 0,
       abortedEarly: Boolean(options.signal?.aborted),
     };
+  } catch (err) {
+    if (isAbortError(err, options.signal)) {
+      throw new Error('已依您的指示取消圖片文字辨識。', { cause: err });
+    }
+    throw err;
   } finally {
     if (ocrSession) await ocrSession.terminate();
     if (canvas) {

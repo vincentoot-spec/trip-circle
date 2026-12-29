@@ -1,23 +1,23 @@
-const CACHE_NAME = 'tripcircle-shell-v3-20261226b';
+const CACHE_NAME = 'tripcircle-shell-v3-20261229a';
 const PRECACHE_URLS = [
   './',
   './index.html',
   './manifest.json',
   './src/icon.svg',
-  './src/styles.css?v=20261226b',
-  './src/app.mjs?v=20261226b',
-  './src/apiClient.mjs?v=20261226b',
-  './src/securityUtils.mjs?v=20261226b',
-  './src/tripScheduler.mjs?v=20261226b',
-  './src/expenseSplitter.mjs?v=20261226b',
-  './src/tripTools.mjs?v=20261226b',
-  './src/spotImageFinder.mjs?v=20261226b',
-  './src/smartClassifier.mjs?v=20261226b',
-  './src/itineraryImporter.mjs?v=20261226b',
-  './src/fileImporter.mjs?v=20261226b',
-  './src/extensions.mjs?v=20261226b',
-  './src/retentionTools.mjs?v=20261226b',
-  './src/memoryCardCanvas.mjs?v=20261226b',
+  './src/styles.css?v=20261229a',
+  './src/app.mjs?v=20261229a',
+  './src/apiClient.mjs?v=20261229a',
+  './src/securityUtils.mjs?v=20261229a',
+  './src/tripScheduler.mjs?v=20261229a',
+  './src/expenseSplitter.mjs?v=20261229a',
+  './src/tripTools.mjs?v=20261229a',
+  './src/spotImageFinder.mjs?v=20261229a',
+  './src/smartClassifier.mjs?v=20261229a',
+  './src/itineraryImporter.mjs?v=20261229a',
+  './src/fileImporter.mjs?v=20261229a',
+  './src/extensions.mjs?v=20261229a',
+  './src/retentionTools.mjs?v=20261229a',
+  './src/memoryCardCanvas.mjs?v=20261229a',
 ];
 
 self.addEventListener('install', (event) => {
@@ -49,7 +49,14 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(req)
       .then((resp) => {
-        if (resp && resp.ok && (url.origin === self.location.origin || url.hostname === 'unpkg.com' || url.hostname.endsWith('googleapis.com'))) {
+        const isTrainedData = url.pathname.endsWith('.traineddata.gz') || url.pathname.endsWith('.traineddata');
+        const isCacheableHost = (
+          url.origin === self.location.origin
+          || url.hostname === 'unpkg.com'
+          || url.hostname === 'cdn.jsdelivr.net'
+          || url.hostname.endsWith('googleapis.com')
+        );
+        if (resp && resp.ok && isCacheableHost && !isTrainedData) {
           const clone = resp.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
         }
