@@ -2,7 +2,7 @@ import {
   escapeHtml,
   extractCoordsFromMapUrl,
   sanitizeHttpUrl,
-} from './securityUtils.mjs?v=20261226b';
+} from './securityUtils.mjs?v=20261229a';
 import {
   buildSmartTripDraft,
   generateSmartSchedule,
@@ -10,7 +10,7 @@ import {
   moveStopToIndex,
   optimizeSingleDayRoute,
   reconcileTripsWithSpots,
-} from './tripScheduler.mjs?v=20261226b';
+} from './tripScheduler.mjs?v=20261229a';
 import {
   callCloudApi,
   createLocalId,
@@ -21,14 +21,14 @@ import {
   saveCachedPublicGuide,
   saveConfig,
   saveLocalData,
-} from './apiClient.mjs?v=20261226b';
+} from './apiClient.mjs?v=20261229a';
 import {
   CATEGORY_META,
   CHECKLIST_CATS,
   LOGISTICS_KINDS,
   STARTER_CHECKLIST,
   TRIP_EXTENSIONS,
-} from './extensions.mjs?v=20261226b';
+} from './extensions.mjs?v=20261229a';
 import {
   EXPENSE_CATEGORIES,
   SUPPORTED_CURRENCIES,
@@ -37,7 +37,7 @@ import {
   fetchLiveRateToTwd,
   parseCustomShares,
   parseParticipantsList,
-} from './expenseSplitter.mjs?v=20261226b';
+} from './expenseSplitter.mjs?v=20261229a';
 import {
   addDaysIso,
   buildGeocodeQueries,
@@ -59,30 +59,30 @@ import {
   resolveGeoScopeSync,
   resolveStopGeoScope,
   searchPlacesCombined,
-} from './tripTools.mjs?v=20261226b';
+} from './tripTools.mjs?v=20261229a';
 import {
   buildSpotFallbackCoverDataUri,
   enrichSpotsWithImages,
   findSpotImageCandidates,
   isUsableSpotImageUrl,
   resolveSpotCoverImage,
-} from './spotImageFinder.mjs?v=20261226b';
+} from './spotImageFinder.mjs?v=20261229a';
 import {
   autoClassifySpot,
   classifyCategory,
   detectDestination,
   extractUrlAndNote,
   reverseGeocodeDestination,
-} from './smartClassifier.mjs?v=20261226b';
+} from './smartClassifier.mjs?v=20261229a';
 import {
   parseAgencyItineraryText,
-} from './itineraryImporter.mjs?v=20261226b';
+} from './itineraryImporter.mjs?v=20261229a';
 import {
   buildImportTemplate,
   extractFileForSpotLibrary,
   extractItineraryFromFile,
   reparseExtractedTextForSpotLibrary,
-} from './fileImporter.mjs?v=20261226b';
+} from './fileImporter.mjs?v=20261229a';
 import {
   BACKUP_REASONS,
   VERDICT_META,
@@ -105,10 +105,10 @@ import {
   swapBackupWithDayStop,
   tallyDatePoll,
   upsertPollOption,
-} from './retentionTools.mjs?v=20261226b';
+} from './retentionTools.mjs?v=20261229a';
 import {
   downloadTripMemoryPoster,
-} from './memoryCardCanvas.mjs?v=20261226b';
+} from './memoryCardCanvas.mjs?v=20261229a';
 
 const ELDER_MODE_KEY = 'tripcircle_elder_mode_v1';
 
@@ -271,10 +271,46 @@ function getSuggestedMembers(activeTrip) {
 }
 
 let leafletMap = null;
+let leafletResizeObserver = null;
+let leafletLoadHooked = false;
+const MAP_FIT_OPTIONS = { padding: [36, 36], maxZoom: 16 };
 let mapAsyncToken = 0;
 let weatherAsyncToken = 0;
 let geoRunToken = 0;
 const autoGeoAttempted = new Set();
+
+function sanitizeCssHexColor(raw) {
+  return /^#[0-9a-fA-F]{3,8}$/.test(String(raw || '')) ? String(raw) : '#0E5A5A';
+}
+
+function cleanupLeafletMap() {
+  if (leafletResizeObserver) {
+    leafletResizeObserver.disconnect();
+    leafletResizeObserver = null;
+  }
+  if (leafletMap) {
+    leafletMap.remove();
+    leafletMap = null;
+  }
+}
+
+function syncLeafletMapSize(container, token) {
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (token === mapAsyncToken && leafletMap) {
+        leafletMap.invalidateSize({ pan: false });
+      }
+    });
+  }
+  if (typeof ResizeObserver === 'function' && container) {
+    leafletResizeObserver = new ResizeObserver(() => {
+      if (token === mapAsyncToken && leafletMap) {
+        leafletMap.invalidateSize({ pan: false, debounceMoveend: true });
+      }
+    });
+    leafletResizeObserver.observe(container);
+  }
+}
 
 function parseHashRoute() {
   const hash = (window.location.hash || '').replace(/^#/, '');
@@ -586,14 +622,40 @@ function renderLeafletMap(trip, day) {
   const container = document.getElementById('leaflet-map');
   if (!container) return;
   const token = ++mapAsyncToken;
-  if (leafletMap) {
-    leafletMap.remove();
-    leafletMap = null;
-  }
+  cleanupLeafletMap();
   const L = window.L;
   const summaryEl = document.getElementById('map-route-summary');
   if (!L) {
-    container.innerHTML = '<div style="padding:18px;font-size:0.86rem;color:#5c635f">地圖元件載入中，您仍可直接點擊上方「開啟 Google Maps 導航」。</div>';
+    const msgEl = document.createElement('div');
+    msgEl.style.cssText = 'padding:18px;font-size:0.86rem;color:#5c635f';
+    msgEl.textContent = '地圖元件載入中，您仍可直接點擊上方「開啟 Google Maps 導航」。';
+    container.replaceChildren(msgEl);
+    if (!leafletLoadHooked) {
+      leafletLoadHooked = true;
+      const scriptEl = document.getElementById('leaflet-script');
+      const onReady = () => {
+        leafletLoadHooked = false;
+        scriptEl?.removeEventListener('load', onReady);
+        window.removeEventListener('load', onReady);
+        if (
+          !window.L
+          || state.view !== 'trips'
+          || state.activeTripTab !== 'itinerary'
+          || state.creatingTrip
+          || !document.getElementById('leaflet-map')
+        ) {
+          return;
+        }
+        const activeTrip = state.data.trips.find((t) => t.id === state.activeTripId);
+        const dayIdx = Math.min(state.activeDayIdx, Math.max(0, (activeTrip?.days?.length || 1) - 1));
+        const activeDay = activeTrip?.days?.[dayIdx];
+        if (activeTrip) {
+          renderLeafletMap(activeTrip, activeDay);
+        }
+      };
+      scriptEl?.addEventListener('load', onReady, { once: true });
+      window.addEventListener('load', onReady, { once: true });
+    }
     return;
   }
 
@@ -612,13 +674,15 @@ function renderLeafletMap(trip, day) {
     });
 
     leafletMap = L.map(container).setView(firstCenter, totalGeoStops > 0 ? 12 : 8);
+    syncLeafletMapSize(container, token);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
       attribution: '&copy; OpenStreetMap contributors',
     }).addTo(leafletMap);
 
     days.forEach((d, dayIdx) => {
-      const color = getDayColor(dayIdx);
+      const safeColor = sanitizeCssHexColor(getDayColor(dayIdx));
+      const safeDayNum = escapeHtml(String(d.dayNumber ?? dayIdx + 1));
       const dayCoords = [];
       const geoStops = (d.stops || []).filter(
         (s) => s.hasCoords && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)),
@@ -628,25 +692,26 @@ function renderLeafletMap(trip, day) {
         dayCoords.push(pt);
         allCoords.push(pt);
         const icon = L.divIcon({
-          className: '',
-          html: `<div class="map-pin-badge" style="background:${color};width:auto;min-width:28px;padding:0 6px;border-radius:999px">D${d.dayNumber}-${idx + 1}</div>`,
-          iconSize: [44, 28],
-          iconAnchor: [22, 14],
+          className: 'map-pin-anchor',
+          html: `<div class="map-pin-badge" style="background:${safeColor}">D${safeDayNum}-${idx + 1}</div>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+          popupAnchor: [0, -16],
         });
         const safeTitle = escapeHtml(stop.title);
         const safeAddr = escapeHtml(stop.address || '');
         const nav = escapeHtml(buildNavUrl(stop));
         L.marker(pt, { icon })
           .addTo(leafletMap)
-          .bindPopup(`<strong>Day ${d.dayNumber}-${idx + 1}. ${safeTitle}</strong>${safeAddr ? `<br/><span>${safeAddr}</span>` : ''}<br/><a href="${nav}" target="_blank" rel="noopener noreferrer">開啟導航</a>`);
+          .bindPopup(`<strong>Day ${safeDayNum}-${idx + 1}. ${safeTitle}</strong>${safeAddr ? `<br/><span>${safeAddr}</span>` : ''}<br/><a href="${nav}" target="_blank" rel="noopener noreferrer">開啟導航</a>`);
       });
       if (dayCoords.length >= 2) {
-        L.polyline(dayCoords, { color, weight: 4, opacity: 0.85 }).addTo(leafletMap);
+        L.polyline(dayCoords, { color: safeColor, weight: 4, opacity: 0.85 }).addTo(leafletMap);
       }
     });
 
     if (allCoords.length >= 2) {
-      leafletMap.fitBounds(allCoords, { padding: [36, 36] });
+      leafletMap.fitBounds(allCoords, MAP_FIT_OPTIONS);
     }
     if (summaryEl) {
       summaryEl.textContent = totalGeoStops > 0
@@ -660,6 +725,7 @@ function renderLeafletMap(trip, day) {
   const geo = stops.filter((s) => s.hasCoords && Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)));
   const defaultCenter = geo.length > 0 ? [Number(geo[0].lat), Number(geo[0].lng)] : [25.033964, 121.564468];
   leafletMap = L.map(container).setView(defaultCenter, geo.length > 0 ? 13 : 8);
+  syncLeafletMapSize(container, token);
 
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19,
@@ -676,10 +742,11 @@ function renderLeafletMap(trip, day) {
     const pt = [Number(stop.lat), Number(stop.lng)];
     coords.push(pt);
     const icon = L.divIcon({
-      className: '',
+      className: 'map-pin-anchor',
       html: `<div class="map-pin-badge">${idx + 1}</div>`,
-      iconSize: [28, 28],
-      iconAnchor: [14, 14],
+      iconSize: [0, 0],
+      iconAnchor: [0, 0],
+      popupAnchor: [0, -16],
     });
     const safeTitle = escapeHtml(stop.title);
     const safeAddr = escapeHtml(stop.address || '');
@@ -697,14 +764,14 @@ function renderLeafletMap(trip, day) {
   const cached = getCachedOsrmRoute(stops, state.routeProfile);
   if (cached && cached.source === 'osrm' && cached.latLngs?.length >= 2) {
     const roadLine = L.polyline(cached.latLngs, { color: '#0E5A5A', weight: 5, opacity: 0.9 }).addTo(leafletMap);
-    leafletMap.fitBounds(roadLine.getBounds(), { padding: [36, 36] });
+    leafletMap.fitBounds(roadLine.getBounds(), MAP_FIT_OPTIONS);
     applyRouteLegsToDom(cached);
     return;
   }
 
   const fallback = computeFallbackLegs(stops, state.routeProfile);
   const dashedLine = L.polyline(coords, { color: '#0E5A5A', weight: 4, opacity: 0.72, dashArray: '6, 6' }).addTo(leafletMap);
-  leafletMap.fitBounds(coords, { padding: [36, 36] });
+  leafletMap.fitBounds(coords, MAP_FIT_OPTIONS);
   applyRouteLegsToDom(fallback);
 
   fetchOsrmRoute(stops, state.routeProfile).then((res) => {
@@ -712,7 +779,7 @@ function renderLeafletMap(trip, day) {
     if (res.source === 'osrm' && res.latLngs?.length >= 2) {
       leafletMap.removeLayer(dashedLine);
       const roadLine = L.polyline(res.latLngs, { color: '#0E5A5A', weight: 5, opacity: 0.9 }).addTo(leafletMap);
-      leafletMap.fitBounds(roadLine.getBounds(), { padding: [36, 36] });
+      leafletMap.fitBounds(roadLine.getBounds(), MAP_FIT_OPTIONS);
     }
     applyRouteLegsToDom(res);
   });
@@ -1684,7 +1751,7 @@ function renderPlannerView() {
           <div id="leaflet-map" class="leaflet-box"></div>
           ${state.mapScope === 'all' && days.length > 0 ? `
             <div class="map-legend">
-              ${days.map((d, dIdx) => `<span class="map-legend-item"><span class="map-legend-dot" style="background:${getDayColor(dIdx)}"></span>Day ${d.dayNumber}（${(d.stops || []).length}）</span>`).join('')}
+              ${days.map((d, dIdx) => `<span class="map-legend-item"><span class="map-legend-dot" style="background:${sanitizeCssHexColor(getDayColor(dIdx))}"></span>Day ${escapeHtml(String(d.dayNumber ?? dIdx + 1))}（${(d.stops || []).length}）</span>`).join('')}
             </div>` : ''}
         </div>
       </div>`;
@@ -2887,6 +2954,8 @@ function render() {
         maybeAutoGeocodeActiveDay(trip, day, dayIdx);
       }, 30);
     }
+  } else {
+    cleanupLeafletMap();
   }
 }
 
